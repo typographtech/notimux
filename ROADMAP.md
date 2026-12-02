@@ -75,12 +75,32 @@ Rules — enforced by review and by tests:
    configuration** — user-asserted at `create_stream`, selecting the ingest
    adapter's verification scheme; a `generic` stream asserts nothing and
    verifies with an optional shared token.
-4. **`EventID` is the single adapter prerogative**, because dedup is core:
-   prefer transport-level IDs (GitHub `X-GitHub-Delivery`, Standard Webhooks
-   `webhook-id` — zero body parsing); tolerate the one body-borne case
-   (Stripe's `evt_…`, lifted by the stripe adapter, the designated expert);
-   fall back to server-minted. `unique(stream, event_id)` is the only
-   content-adjacent rule in the system, and it never inspects the blob.
+4. **`EventID` — the exact rules.** Dedup is core, so its key gets one
+   specification every adapter follows:
+   - **Transport-level first**: GitHub `X-GitHub-Delivery`, Standard
+     Webhooks `webhook-id` — no body parsing.
+   - **Body-borne, best-effort**: Stripe's `evt_…` is the one sanctioned
+     body extraction, done by the stripe adapter. Extraction never
+     rejects: signature verification over raw bytes is the only rejection
+     path; a signed body whose ID is missing or unparseable falls back
+     to minting.
+   - **Minted fallback = CSPRNG, never a content hash.** The minted ID
+     asserts no identity: `eventId` is a claim consumers are required to
+     trust for dedup, and bytes cannot support an identity claim — a
+     sender may legitimately deliver identical bytes twice as distinct
+     events. A content hash would false-dedup exactly those (two
+     identical pings → one silently dropped: the one failure mode the
+     protocol stack cannot detect). A random ID means an ID-less
+     redelivery may be stored twice — the spec's priced-in error
+     (at-least-once), absorbed by consumer-side `eventId` dedup.
+   - **Append dedup (a `core.Log` guarantee):** the log enforces
+     `unique(stream, event_id)` within a bounded **duplicate window —
+     default 24 h** — via JetStream's native message-ID suppression
+     (cheap at notification volumes; catches effectively all provider
+     retry storms). Repeats beyond the window are stored again;
+     at-least-once plus consumer-side `eventId` dedup absorbs them.
+     Every consumer sees deduplicated streams by construction — this
+     is a property of the log, not of any ingest adapter.
 5. **Every consumer has a degraded-but-functional path for streams it cannot
    interpret** (opaque blob → `{meta, blob_base64}` in MCP; "delivery
    received at 14:02" in RSS). Degradation is correct product behavior, not
@@ -158,6 +178,19 @@ externalizes the queue mechanics:
 The Log API is a deliberate seam: a Postgres-backed log implementation could
 replace JetStream later — to simplify self-host, or if NATS operations ever
 prove burdensome — without changes to ingest or consumers.
+
+**Retention (explicit).** Limits-based and hard: JetStream evicts
+oldest-first at each ceiling, `OldestSeq` advances with it, and consumers
+read the advance as `truncated`. Defaults: 7 days / 256 MiB per stream
+(`NOTIMUX_RETENTION_DAYS`, `NOTIMUX_RETENTION_MAX_MB`); the embedded
+server caps its total store (`NOTIMUX_JS_MAX_STORE_MB`, default 2 GiB) so
+self-host disk is structurally bounded — per-stream ceilings bound each
+stream, and account-level stream caps (M2) bound the count. Age expiry is
+server-native: the log itself needs no sweeper. The only sweepers in the
+system are SQL-side or lifecycle glue: the M6 webhook-registry TTL sweeper,
+and the orphan-stream sweeper covering `delete_stream` crash windows (M2).
+Per-stream retention overrides arrive with stream-create config if wanted;
+global defaults until then.
 
 **Metadata: SQL** — accounts, tokens (SHA-256 at rest, constant-time
 compare), streams (core fields), per-adapter `ingest_configs` (opaque to the
@@ -242,8 +275,10 @@ reference for ambiguous corners.
   no-expiry grants are a deliberate non-goal until upstream solves them.
 - **Draft-compat awareness:** some deployed clients still read pre-Final
   forms (the top-level `events` capability key from the old sketch; old
-  `-32015` error codes). Conformance (M7) includes a draft-compat check;
-  advertising both capability shapes is acceptable if a real client needs it.
+  `-32015` error codes). notimux advertises both capability shapes from M2 —
+  the Final form via `AddExtension`, the draft-era top-level `events` key via
+  `ServerCapabilities.Experimental` (no fork needed) — and conformance (M7)
+  includes a draft-compat matrix against them.
 
 ---
 
@@ -276,6 +311,24 @@ There are exactly **three credential domains**, one per layer:
  email-in:  SPF/DKIM + allowlists                                phone app (later):
  (later)    + rate/size limits (TBD)                               device tokens
 ```
+
+**Ownership.** A stream is owned by one account, and **every token of that
+account has full stream access** — that is the multi-token answer for v1:
+a CI token and a laptop token are one principal's two keys. Cross-account
+sharing stays out of scope (§14). MCP subscribes as whichever token's
+principal authenticated.
+
+**Abuse & limits.**
+
+- Account creation: per-IP registration rate limit (0.2 req/s, burst 3 →
+  429), open by default, invite-gated when `NOTIMUX_INVITE_CODE` is set.
+- Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
+  (`-32025`) with `data.limit: "streams"`.
+- Ingest (M3): per-IP and per-stream rate limits; body ≤ 1 MiB
+  (`NOTIMUX_MAX_BODY_BYTES`); `Meta` ≤ 16 keys / 1 KiB total.
+- Tokens: mint/revoke/list; revocation is effective on the next request;
+  rotation = mint new + revoke old; multiple concurrent tokens per
+  account are the supported pattern (CI and laptop coexisting).
 
 ---
 
@@ -314,7 +367,10 @@ The v1 webhook adapters:
 
 Inbound rules common to all adapters (core-provided, outside adapters):
 raw-body size cap (default 1 MiB, configurable), per-IP and per-stream rate
-limits, fast 2xx after durable append, `unique(stream, event_id)` dedup.
+limits, fast 2xx after durable append, dedup enforced by the Log (§2 rule 4).
+`generic` streams verify with an optional shared token supplied as
+`Authorization: Bearer <token>` or `?token=`; a missing or mismatched token
+when one is configured → `401`. No signature scheme is attempted.
 
 **Future adapters own their own threat models.** Inbound email has no
 pre-shared secret on open SMTP: the email-in adapter's anti-spam/DoS design
@@ -380,13 +436,13 @@ ROADMAP.md               this document
 | # | Deliverable |
 | --- | --- |
 | **M0** | **Repo & docs scaffolding (this change):** README, CONTRIBUTING, SECURITY, FORK charter, this ROADMAP, `.gitignore`, `go.mod`, Makefile, CI skeleton, placeholder `cmd/notimux` |
-| **M1** | Core skeleton: envelope package, config, auth (accounts/tokens/invite), SQL store + migrations, NATS wiring (embedded/external), `/v1/agents`, `/v1/tokens` |
-| **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), extension advertisement, auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over core + ingest-adapter `Configure`/`Rotate` hooks; `/v1/streams` REST parity |
-| **M3** | Ingest: `/hooks/{stream_id}`, the four webhook adapters with their `Verify` hooks and `ingest_configs` storage, envelope mint, `unique(stream, event_id)` dedup, size caps, fast-ack, JetStream publish |
-| **M4** | Poll: `events/list` + `events/poll` end-to-end — cursors, `hasMore`/`nextPollMs`, `maxAgeMs`, `truncated`, delivery-time authz, error codes; e2e tests via SDK client custom methods |
+| **M1** | Core skeleton: envelope package, config, auth (accounts/tokens/invite), SQL store + migrations, NATS wiring (embedded/external, global store ceiling), Log Append dedup window (§2 rule 4), `/v1/agents`, `/v1/tokens` |
+| **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), extension advertisement + draft-era top-level `events` key via `ServerCapabilities.Experimental`, auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over core + ingest-adapter `Configure`/`Rotate` hooks, per-account stream caps (default 20 → `ResourceExhausted`), orphan-stream sweeper; `/v1/streams` REST parity |
+| **M3** | Ingest: `/hooks/{stream_id}`, the four webhook adapters with their `Verify` hooks and `ingest_configs` storage, envelope mint (EventID per §2 rule 4), size caps, fast-ack, JetStream publish |
+| **M4** | Poll: `events/list` + `events/poll` end-to-end — cursors, `hasMore`/`nextPollMs`, `maxAgeMs`, `truncated`, delivery-time authz; spec-literal error-code and cursor-edge table tests; e2e via SDK client custom methods |
 | **M5** | Push: the fork (single-commit patch per FORK.md), `events/stream` loop — `active`/`event`/`heartbeat`/`terminated`, cancellation, reconnect-from-cursor; e2e including a real OpenCode manual test. **After M5:** file the upstream field-report proposal anchored to go-sdk#745 |
-| **M6** | Webhook-out: `events/subscribe`/`unsubscribe` (finite TTL grants, idempotent upsert on `(principal, url, name, arguments)`), verification handshake, SSRF guard, Standard Webhooks signing, retry/backoff via JetStream durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes |
-| **M7** | Conformance + seam proof: official events conformance scenarios when released (mcpkit's interim scenarios otherwise), draft-compat matrix, **a minimal RSS consumer built with zero changes to `core/` or `ingest/`** (the modularity gate), Docker/deploy, docs polish, release v0.1.0 |
+| **M6** | Webhook-out: `events/subscribe`/`unsubscribe` (finite TTL grants, idempotent upsert on `(principal, url, name, arguments)`), verification handshake, SSRF guard, Standard Webhooks signing, retry/backoff via JetStream durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes; duplicate/out-of-order delivery chaos tests |
+| **M7** | Conformance + seam proof: official events conformance scenarios when released (mcpkit's interim scenarios otherwise), draft-compat matrix, **a minimal RSS consumer passing the modularity gate** — imports limited to `internal/core` and its own package; diff touches nothing outside `internal/consumers/rss/` except one registration line; `core/` and `ingest/` tests pass unchanged — Docker/deploy, docs polish, release v0.1.0 |
 
 **Ongoing from M5:** weekly fork-rebase CI job.
 
@@ -397,7 +453,11 @@ ROADMAP.md               this document
 - **Unit:** envelope codec, cursor codec, per-source HMAC verifiers, SSRF
   classifier, token auth, adapter Configure/Rotate hooks.
 - **Integration:** embedded NATS + in-memory SQLite; JetStream consumer
-  lifecycle; retention sweeps.
+  lifecycle; retention behavior (truncation via ceiling eviction, Append
+  duplicate window).
+- **Spec-literal:** table tests straight from the extension text — error
+  codes and cursor edge cases (M4), duplicate/out-of-order delivery chaos
+  (M6) — so conformance at M7 confirms rather than discovers.
 - **E2E:** SDK client custom methods for poll; a raw SSE client for push; an
   `httptest` receiver verifying deliveries with the official Standard
   Webhooks verifier for webhook-out.
