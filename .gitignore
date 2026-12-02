@@ -1,0 +1,25 @@
+# binaries
+/notimux
+/bin/
+/dist/
+
+# go test/build artifacts
+*.test
+*.out
+coverage.*
+
+# local dev state (self-host runs embedded NATS + SQLite here)
+/data/
+*.db
+*.db-shm
+*.db-wal
+/jetstream/
+
+# environment
+.env
+.env.local
+
+# editors / os
+.idea/
+.vscode/
+.DS_Store

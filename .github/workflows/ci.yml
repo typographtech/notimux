@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: fmt-check
+        run: make fmt-check
+
+      - name: vet
+        run: make vet
+
+      - name: test
+        run: make test
+
+  # M5+: weekly check that the go-sdk fork (see FORK.md) rebases cleanly
+  # onto the latest upstream release tag and that notimux's tests pass
+  # against it. Disabled until the fork exists.
+  #
+  # fork-rebase:
+  #   if: github.repository == 'typograph/notimux'
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - run: ./scripts/fork-rebase-check.sh

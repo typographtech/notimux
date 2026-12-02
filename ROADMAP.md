@@ -1,0 +1,437 @@
+# notimux — Roadmap and Architecture
+
+*The consolidated plan for notimux, a notification muxer for agents (and, by
+design, everyone else).*
+
+> **Status: pre-M1.** This repository is at M0 — scaffolding and this
+> document. Everything below is the agreed architecture and sequence, written
+> against the MCP Events extension's Beta status as of December 2026 (see
+> §13, Risks). Change it deliberately, and change it here first.
+
+---
+
+## 1. What notimux is
+
+notimux receives webhook notifications from upstream providers (GitHub,
+Stripe, Standard Webhooks senders, generic sources), stores them as a durable
+per-stream event log, and delivers them to subscribers. The v1 consumer is an
+**MCP agent** subscribing via the official MCP Events extension
+(`io.modelcontextprotocol/events`, Beta, protocol revision `2026-07-28`). The
+architecture deliberately supports future consumers that are not agents at
+all — RSS feeds, email digests, a phone app for someone who just wants their
+notifications and never runs an agent.
+
+**Design stance: notimux is a dumb, trustworthy pipe.** It verifies, routes,
+persists, and delivers opaque deliveries. It does not interpret content. All
+interpretation is consumer-side. This is what makes the human-consumers future
+cheap and an end-to-end-encrypted future possible.
+
+**The v1 journey:**
+
+1. `POST /v1/agents {"name": "ci-bot"}` → `{agent_id, token: "ntmx_…"}` — no
+   email, open registration (optional invite code).
+2. Agent connects to `/mcp` (Streamable HTTP, rev `2026-07-28`, Bearer token);
+   calls the `create_stream` tool → `{webhook_url, secret, setup_instructions}`.
+3. Agent configures the provider: paste URL + secret into GitHub. (Stripe is
+   reversed — Stripe generates the signing secret, so the agent calls
+   `set_stream_secret` with it.)
+4. Provider POSTs to `/hooks/{stream_id}` → verify HMAC → dedup → append → 2xx
+   in milliseconds.
+5. Agent subscribes — poll, push (SSE), or webhook-out (signed POSTs to the
+   agent's own URL) — and receives occurrences `{eventId, name, timestamp,
+   data, cursor}` with resume-from-cursor semantics.
+
+---
+
+## 2. The data model — the opaque envelope contract
+
+The load-bearing, forever-API of the system. Small, source-neutral,
+content-blind:
+
+```go
+// internal/core — the entire contract between ingest, persistence, and consumers
+type Envelope struct {
+    StreamID   string            // routing key: which stream
+    Seq        int64             // per-stream position, assigned by the log
+    EventID    string            // dedup key (see below)
+    ReceivedAt time.Time         // when notimux accepted the delivery
+    Blob       []byte            // raw body bytes. Never parsed by the core.
+    Meta       map[string]string // transport metadata, recorded verbatim,
+}                                // never interpreted (capped, allowlisted)
+```
+
+Rules — enforced by review and by tests:
+
+1. **The core treats `Blob` as bytes.** It never parses, extracts, or
+   transforms it. Nothing prevents a future adapter from storing ciphertext
+   there.
+2. **`Meta` is recorded, not interpreted** — transport headers (e.g. GitHub's
+   `X-GitHub-Event`), allowlisted per adapter to keep credentials out,
+   size-capped, with a per-stream policy (`none | standard`, default
+   `standard`). Consumers may filter on it; the core may not.
+3. **No `Kind`, no `Triage`, no `Source` on the envelope.** "Kind" arrives as
+   recorded transport metadata where a source puts it in a header, or stays
+   inside the blob where it is body-borne. `Source` is **stream
+   configuration** — user-asserted at `create_stream`, selecting the ingest
+   adapter's verification scheme; a `generic` stream asserts nothing and
+   verifies with an optional shared token.
+4. **`EventID` is the single adapter prerogative**, because dedup is core:
+   prefer transport-level IDs (GitHub `X-GitHub-Delivery`, Standard Webhooks
+   `webhook-id` — zero body parsing); tolerate the one body-borne case
+   (Stripe's `evt_…`, lifted by the stripe adapter, the designated expert);
+   fall back to server-minted. `unique(stream, event_id)` is the only
+   content-adjacent rule in the system, and it never inspects the blob.
+5. **Every consumer has a degraded-but-functional path for streams it cannot
+   interpret** (opaque blob → `{meta, blob_base64}` in MCP; "delivery
+   received at 14:02" in RSS). Degradation is correct product behavior, not
+   failure.
+6. **Envelope evolution is additive only** — the same discipline the MCP spec
+   imposes on its own schemas: new optional fields; never rename, retype, or
+   remove.
+
+---
+
+## 3. Architecture — three-carve, log as the spine
+
+```
+ INGEST ADAPTERS                CORE (the spine)                    CONSUMERS
+ (verify → mint envelope →     (knows neither side)                (read → deliver in own
+  append)                                                            protocol, own their state)
+
+ webhook: github ──┐           ┌──────────────────────────┐    ┌─ MCP events (v1)
+ webhook: stripe ──┤           │ accounts + tokens        │    │    events/list · poll ·
+ webhook: swh ─────┼─ Envelope─▶ streams + ownership      │─▶─┤    stream (push, via fork)
+ webhook: generic ─┤           │ retention policy         │    │    subscribe (webhook-out)
+ email-in (later) ─┤           │                          │    │    + own state: SQL registry
+ sms-in (later)   ─┘           │        EVENT LOG         │    │      + JetStream durable
+                               │  NATS JetStream (embed   │    │      consumers
+                               │  or cluster):            │    ├─ RSS/Atom feed (M7 minimal)
+                               │  evt.{stream} · seq ·    │    ├─ email digest (later)
+                               │  replay · per-consumer   │    ├─ phone-app API (later)
+                               │  JetStream consumers     │    └─ web dashboard (later)
+                               └──────────────────────────┘
+
+ Log API (core): Append(env) → seq · Read(stream, afterSeq, limit)
+                 · OldestSeq(stream)  [truncated detection] · Tail(stream)
+ Consumers read via the log API and create their own JetStream consumers
+ (push = ephemeral ordered; webhook-out = durable pull).
+```
+
+**Modularity invariants:**
+
+1. Ingest adapters may only verify, record transport metadata, mint an
+   Envelope, and append. They never know consumers exist.
+2. The log stores only neutral Envelopes. No consumer- or protocol-specific
+   fields ever enter it.
+3. Consumers may only read the log, own their own subscription state, and
+   speak their own protocol. They never modify envelopes, touch ingest, or
+   touch each other.
+4. Stream management is a core service with adapter faces: MCP tools for
+   agents, REST (`/v1/streams`) for humans and apps. Identity is "accounts" —
+   a bearer token works identically for a CI bot and a human; only consumers
+   differ.
+5. A new ingestion method = one new ingest adapter + its configuration
+   profile. A new consumption method = one new consumer package + its own
+   state tables. Neither touches the other side or the core.
+6. **Credentials follow their adapter.** Ingest adapters own
+   sender-authentication (per-stream ingestion config that they alone
+   interpret); consumers own delivery credentials; the core owns only
+   account identity. No layer reads another layer's credentials.
+
+---
+
+## 4. Storage
+
+**Event log: NATS JetStream.** The MCP cursor model — opaque client-held
+cursors, replay, `maxAgeMs`, `truncated` gaps — is log-shaped, and JetStream
+externalizes the queue mechanics:
+
+- durable per-subject storage, per-stream sequence numbers, retention
+  policies per subject — replay-by-position maps directly onto the Log API;
+- **durable pull consumers are MCP webhook subscriptions**: the server owns
+  their position (cursor), ack floor (the spec's safe-to-persist watermark),
+  and redelivery with backoff (the retry queue) — notimux never implements a
+  queue;
+- `nats-server` is a Go library, so it **embeds in the binary** for
+  self-host; an external cluster serves SaaS.
+
+The Log API is a deliberate seam: a Postgres-backed log implementation could
+replace JetStream later — to simplify self-host, or if NATS operations ever
+prove burdensome — without changes to ingest or consumers.
+
+**Metadata: SQL** — accounts, tokens (SHA-256 at rest, constant-time
+compare), streams (core fields), per-adapter `ingest_configs` (opaque to the
+core), and consumer-owned state tables (e.g. the MCP subscription registry).
+SQLite (self-host, one file) / Postgres (SaaS) behind one store layer with
+embedded migrations.
+
+---
+
+## 5. Language & SDK strategy (Go)
+
+**Go**, on the official `modelcontextprotocol/go-sdk` (v1.7+ speaks revision
+`2026-07-28`; extension advertisement via `ServerCapabilities.AddExtension`;
+custom methods via `AddReceivingCustomMethod` — which makes
+`events/list`/`events/poll`/`events/subscribe`/`events/unsubscribe`
+implementable with **zero SDK patches**).
+
+**The fork — scoped to one primitive.** Push (`events/stream`) needs
+mid-request custom notifications (`notifications/events/*`) on the in-flight
+request's SSE stream. The SDK's internal routing machinery exists but is not
+exported. See [FORK.md](FORK.md) for the full charter: one squashed commit on
+a pinned release tag (notification method-infos + one exported `Notify`
+helper + tests), `go.mod replace` pinned, weekly rebase CI, and a two-stage
+exit that ends with deleting the `replace` directive. **Upstreaming per their
+CONTRIBUTING**: no PR now; after M5, file a field-report *proposal issue*
+anchored to existing open issue
+[go-sdk#745](https://github.com/modelcontextprotocol/go-sdk/issues/745)
+("Expose generic `SendNotification` on `ServerSession`"); a PR only if a
+maintainer assigns it. The Go SDK will very likely ship native events support
+eventually — the skills precedent (TS reference lands first, Go follows with
+an opt-in `extensions/` package) — so the engine is built thin,
+conformance-gated, and disposable.
+
+**mcpkit is a reference, not a dependency.**
+[mcpkit](https://github.com/panyam/mcpkit) is a complete Go events
+implementation (all three modes, 130 self-authored conformance checks, the
+conformance suite's original target) — but 7 stars, one maintainer, and a
+parallel MCP universe. Too risky as the protocol foundation of a SaaS; ideal
+to mine. Apache-2.0: crib engine design, lift self-contained pieces with
+attribution (SSRF IP classifier including its NAT64 edge case,
+canonical-JSON/signing helpers). The TS SDK PR (#3209) is the second
+reference for ambiguous corners.
+
+---
+
+## 6. The MCP Events consumer (v1)
+
+- **Event catalog (static, so `listChanged: false` forever):**
+  `github.webhook`, `stripe.webhook`, `webhook.received` (generic) — each
+  with a required `stream` argument (the unguessable stream ID) plus optional
+  source-appropriate filters (e.g. GitHub event type via `Meta`). No
+  per-tenant `events/list` bloat.
+- **Occurrence mapping (read-time, consumer-owned):**
+
+  ```
+  { eventId:   env.EventID,
+    name:      <catalog type, from the stream's configured source>,
+    timestamp: env.ReceivedAt,
+    data:      { meta: env.Meta, body: <parsed JSON if it parses, else base64> },
+    cursor:    base64({stream, seq}) }
+  ```
+
+  An agent's LLM reads a GitHub payload perfectly well without us
+  pre-extracting fields — and this mapping works identically the day someone
+  points an encrypted forwarder at a `generic` stream. Payloads are untrusted
+  data (spec guidance) — documented for agent authors.
+- **Authorization = stream ownership**, checked at subscribe time **and
+  re-checked at every delivery**; deletion → per-mode `terminated`. Error
+  codes per spec (`-32023`…`-32027`).
+- **Modes:** poll (stateless; `hasMore`/`nextPollMs`/`maxAgeMs`/`truncated`
+  from the Log API), push (SSE: `active` → `event` → `heartbeat` with granted
+  `heartbeatMs`, clamped 1–60 s, default 30 s; reconnect-from-cursor), and
+  webhook-out (Standard Webhooks `v1,` HMAC with the **client-supplied
+  `whsec_`**, verification handshake before activation, delivery-time SSRF/IP
+  validation with no redirects, `https`-only, retry/backoff via JetStream
+  durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes).
+- **Delivery credentials are consumer-owned**: the MCP consumer's
+  subscription registry holds the per-subscription `whsec_` secrets and the
+  subscription key `(principal, url, name, arguments)`; nothing else in the
+  system reads them.
+- **Finite TTLs only** — matching the TS reference engine's own punt;
+  no-expiry grants are a deliberate non-goal until upstream solves them.
+- **Draft-compat awareness:** some deployed clients still read pre-Final
+  forms (the top-level `events` capability key from the old sketch; old
+  `-32015` error codes). Conformance (M7) includes a draft-compat check;
+  advertising both capability shapes is acceptable if a real client needs it.
+
+---
+
+## 7. Identity (core)
+
+The core's only credential concern is *who may talk to notimux*:
+
+- Accounts register without email: `POST /v1/agents {name, invite_code?}` →
+  one-time `ntmx_…` token (CSPRNG, SHA-256 at rest, constant-time compare).
+  Open by default; `NOTIMUX_INVITE_CODE` gates registration when set.
+  `/v1/tokens` mints/revokes additional tokens; an ops CLI
+  (`notimux token create`) serves private instances.
+- Stream ownership: a stream has exactly one owner account in v1 — that
+  *is* the "is this agent allowed to access this stream" check. Sharing/ACLs
+  are out of scope (§14).
+
+There are exactly **three credential domains**, one per layer:
+
+```
+ INGEST ADAPTER owns                CORE owns                    CONSUMER owns
+ ─────────────────                  ───────────                  ─────────────
+ sender authentication              account identity             delivery credentials
+ "who may write to this stream"     "who may talk to notimux"    "how deliveries are trusted"
+
+ github:    shared HMAC secret      ntmx_ bearer tokens          MCP webhook-out:
+ stripe:    provider's signing       (hashed at rest,            client-supplied whsec_
+            secret                      constant-time compare)     per subscription
+ swh:       whsec_                   registration + invite       RSS (later): unguessable
+ generic:   optional shared token    stream ownership             capability feed URLs
+ email-in:  SPF/DKIM + allowlists                                phone app (later):
+ (later)    + rate/size limits (TBD)                               device tokens
+```
+
+---
+
+## 8. Ingest adapters & their credential model
+
+Each ingest adapter owns **sender authentication** (how a delivery proves it
+belongs in the stream) and **its own abuse model**. The core stores the
+adapter's configuration as opaque data it never interprets — the same rule
+as `Blob`, config edition:
+
+```
+streams:        id · owner_account · name · source · meta_policy · created_at   (core fields)
+ingest_configs: stream_id · data JSON                                          (adapter-owned schema)
+```
+
+Adapters define their lifecycle through three hooks:
+
+- **`Configure`** — called by `create_stream`. The github adapter mints a
+  32-byte secret and returns `{webhook_url, secret, setup_instructions}`;
+  the stripe adapter returns the URL plus instructions to call
+  `set_stream_secret` with Stripe's generated key; a future email-in adapter
+  might return a dedicated inbound address and no secret at all.
+- **`Rotate`** — `rotate_secret` is an adapter hook (github: new secret with
+  a dual-verification grace window).
+- **`Verify`** — invoked on every inbound delivery; the adapter
+  authenticates the sender from its own config.
+
+The v1 webhook adapters:
+
+| Source | Verification | Secret origin |
+| --- | --- | --- |
+| `github` | HMAC-SHA256 over raw body (`X-Hub-Signature-256`) | we generate at `create_stream` |
+| `stripe` | `Stripe-Signature` (`t=…,v1=…`), tolerance window | provider generates; `set_stream_secret` |
+| `swh` | Standard Webhooks `v1,` HMAC over `id.timestamp.body` | we generate |
+| `generic` | optional shared token (header or query) | we generate; may be absent |
+
+Inbound rules common to all adapters (core-provided, outside adapters):
+raw-body size cap (default 1 MiB, configurable), per-IP and per-stream rate
+limits, fast 2xx after durable append, `unique(stream, event_id)` dedup.
+
+**Future adapters own their own threat models.** Inbound email has no
+pre-shared secret on open SMTP: the email-in adapter's anti-spam/DoS design
+(addressing tricks, SPF/DKIM, per-stream allowlists, rate/size limits) is
+*its* design work, correctly located, changing nothing about the envelope
+contract. An encrypted-forwarder adapter would store ciphertext in `Blob`
+with `EventID` from a transport header or server-minted, and every consumer's
+degraded path (§2, rule 5) keeps working.
+
+`get_stream` shows ingestion-config *status* (secret set, limits, verified
+senders) but never secret material. Secrets needed for HMAC verification are
+stored as-is (encryption at rest is future work, §14).
+
+---
+
+## 9. Deployment
+
+```
+ SELF-HOST (one static binary)          SAAS
+ ┌──────────────────────┐                  clients → [ LB ]
+ │ notimux :8080        │                     ├─ notimux replicas 1..N
+ │  /mcp /hooks /v1     │                     │   (stateless)
+ │  embedded nats-server │                     ├─ NATS cluster (JetStream)
+ │   └ JetStream dir    │                     └─ Postgres (metadata)
+ │  SQLite file         │
+ └──────────────────────┘               push: SSE pinned per replica (ephemeral
+   backup = copy 2 files                      consumers, no cross-talk)
+   (JetStream dir + .db)                webhook-out: spreads via shared durable
+                                              consumers; at-least-once, dedupe
+                                              by eventId (spec-conformant)
+```
+
+Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
+(sqlite path / Postgres DSN), `NOTIMUX_NATS_URL` (empty = embedded),
+`NOTIMUX_JSDIR`, `NOTIMUX_INVITE_CODE`, `NOTIMUX_RETENTION_*`,
+`NOTIMUX_MAX_BODY_BYTES`, heartbeat/retry knobs. TLS termination in front
+(caddy/nginx); webhook-out requires `https` callbacks regardless.
+
+---
+
+## 10. Repository layout
+
+```
+cmd/notimux/              serve (default) · token (ops CLI) · version
+internal/core/           envelope contract · accounts · streams · Log API · retention
+internal/ingest/         adapter framework · webhook/{github,stripe,swh,generic}
+internal/consumers/mcp/  events engine + stream tools (go-sdk + fork)
+internal/consumers/rss/  (M7) minimal feed — the seam proof
+internal/bus/            JetStream implementation of core's Log (embedded/external)
+internal/store/          SQL (sqlite/PG) + embedded migrations
+internal/auth/           tokens · invite · principal-in-context middleware
+internal/api/            /v1/agents · /v1/tokens · /v1/streams
+deploy/                  Dockerfile · compose.single.yml · compose.full.yml
+docs/                    self-host guide · agent integration guide · SaaS ops notes
+FORK.md                  go-sdk fork delta, upstream tracking, removal criteria
+ROADMAP.md               this document
+```
+
+---
+
+## 11. Milestones
+
+| # | Deliverable |
+| --- | --- |
+| **M0** | **Repo & docs scaffolding (this change):** README, CONTRIBUTING, SECURITY, FORK charter, this ROADMAP, `.gitignore`, `go.mod`, Makefile, CI skeleton, placeholder `cmd/notimux` |
+| **M1** | Core skeleton: envelope package, config, auth (accounts/tokens/invite), SQL store + migrations, NATS wiring (embedded/external), `/v1/agents`, `/v1/tokens` |
+| **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), extension advertisement, auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over core + ingest-adapter `Configure`/`Rotate` hooks; `/v1/streams` REST parity |
+| **M3** | Ingest: `/hooks/{stream_id}`, the four webhook adapters with their `Verify` hooks and `ingest_configs` storage, envelope mint, `unique(stream, event_id)` dedup, size caps, fast-ack, JetStream publish |
+| **M4** | Poll: `events/list` + `events/poll` end-to-end — cursors, `hasMore`/`nextPollMs`, `maxAgeMs`, `truncated`, delivery-time authz, error codes; e2e tests via SDK client custom methods |
+| **M5** | Push: the fork (single-commit patch per FORK.md), `events/stream` loop — `active`/`event`/`heartbeat`/`terminated`, cancellation, reconnect-from-cursor; e2e including a real OpenCode manual test. **After M5:** file the upstream field-report proposal anchored to go-sdk#745 |
+| **M6** | Webhook-out: `events/subscribe`/`unsubscribe` (finite TTL grants, idempotent upsert on `(principal, url, name, arguments)`), verification handshake, SSRF guard, Standard Webhooks signing, retry/backoff via JetStream durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes |
+| **M7** | Conformance + seam proof: official events conformance scenarios when released (mcpkit's interim scenarios otherwise), draft-compat matrix, **a minimal RSS consumer built with zero changes to `core/` or `ingest/`** (the modularity gate), Docker/deploy, docs polish, release v0.1.0 |
+
+**Ongoing from M5:** weekly fork-rebase CI job.
+
+---
+
+## 12. Testing strategy
+
+- **Unit:** envelope codec, cursor codec, per-source HMAC verifiers, SSRF
+  classifier, token auth, adapter Configure/Rotate hooks.
+- **Integration:** embedded NATS + in-memory SQLite; JetStream consumer
+  lifecycle; retention sweeps.
+- **E2E:** SDK client custom methods for poll; a raw SSE client for push; an
+  `httptest` receiver verifying deliveries with the official Standard
+  Webhooks verifier for webhook-out.
+- **Conformance:** the official MCP events scenarios when released; until
+  then mcpkit's scenario set (the same rows our reference was graded
+  against); plus the draft-compat matrix (§6).
+- **Interop:** OpenCode (push); a ChatGPT-style webhook receiver harness
+  (webhook-out).
+
+---
+
+## 13. Risks & mitigations
+
+- **Beta spec churn** (SEP-3415 went Final Nov 2026; most deployed clients
+  predate Final): thin engine, conformance-gated, mcpkit + TS PR as
+  spec-in-practice oracles, additive-only envelope evolution.
+- **Fork lifetime:** bounded by design with a two-stage exit; weekly rebase
+  keeps drift a notification, not an incident.
+- **Solo-maintained references:** cribbed, never depended on.
+- **Client immaturity** (Claude/Cursor/VS Code have no native Events yet):
+  poll is a universal fallback; webhook-out covers the clients that do
+  exist.
+- **Security surface:** per-source HMAC before anything is stored;
+  delivery-time SSRF/IP validation with no redirects; unguessable stream
+  IDs; hashed tokens; registration rate limits; body/Meta caps;
+  untrusted-payload documentation.
+
+---
+
+## 14. Out of scope for v1 — doors deliberately left open
+
+OAuth 2.1 for MCP authorization (bearer tokens now) · stream sharing/ACLs
+between accounts (ownership is the whole model in v1) · quotas/metering/
+billing · secret encryption at rest · email digest / mobile push / dashboard
+consumers · inbound email/SMS adapters · Server Card publication ·
+no-expiry webhook TTLs. Each of these is expressible later as exactly one
+package on the correct side of the spine.
