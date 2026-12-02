@@ -95,7 +95,8 @@ Rules — enforced by review and by tests:
      (at-least-once), absorbed by consumer-side `eventId` dedup.
    - **Append dedup (a `core.Log` guarantee):** the log enforces
      `unique(stream, event_id)` within a bounded **duplicate window —
-     default 24 h** — via JetStream's native message-ID suppression
+     default 24 h, never longer than the stream's retention age** —
+     via JetStream's native message-ID suppression
      (cheap at notification volumes; catches effectively all provider
      retry storms). Repeats beyond the window are stored again;
      at-least-once plus consumer-side `eventId` dedup absorbs them.

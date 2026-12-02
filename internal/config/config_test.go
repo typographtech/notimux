@@ -1,0 +1,93 @@
+package config
+
+import (
+	"testing"
+	"time"
+)
+
+func TestFromEnvDefaults(t *testing.T) {
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if c.Addr != ":8080" || c.BaseURL != "http://localhost:8080" || c.DBPath != "notimux.db" {
+		t.Fatalf("string defaults: %+v", c)
+	}
+	if c.NATSURL != "" || c.JSDir != "jetstream" || c.InviteCode != "" {
+		t.Fatalf("bus/invite defaults: %+v", c)
+	}
+	if c.MaxBodyBytes != 1<<20 {
+		t.Fatalf("MaxBodyBytes = %d", c.MaxBodyBytes)
+	}
+	if c.RetentionAge != 7*24*time.Hour {
+		t.Fatalf("RetentionAge = %v", c.RetentionAge)
+	}
+	if c.RetentionMaxBytes != 256<<20 {
+		t.Fatalf("RetentionMaxBytes = %d", c.RetentionMaxBytes)
+	}
+	if c.JSMaxStoreBytes != 2048<<20 {
+		t.Fatalf("JSMaxStoreBytes = %d", c.JSMaxStoreBytes)
+	}
+}
+
+func TestFromEnvOverrides(t *testing.T) {
+	t.Setenv("NOTIMUX_ADDR", ":9999")
+	t.Setenv("NOTIMUX_BASE_URL", "https://hooks.example.com/")
+	t.Setenv("NOTIMUX_DB", "other.db")
+	t.Setenv("NOTIMUX_NATS_URL", "nats://cluster:4222")
+	t.Setenv("NOTIMUX_JSDIR", "jsdata")
+	t.Setenv("NOTIMUX_INVITE_CODE", "sesame")
+	t.Setenv("NOTIMUX_MAX_BODY_BYTES", "4096")
+	t.Setenv("NOTIMUX_RETENTION_DAYS", "3")
+	t.Setenv("NOTIMUX_RETENTION_MAX_MB", "8")
+	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "64")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if c.Addr != ":9999" {
+		t.Fatalf("Addr = %q", c.Addr)
+	}
+	// A trailing slash is trimmed so webhook URL joining stays clean.
+	if c.BaseURL != "https://hooks.example.com" {
+		t.Fatalf("BaseURL = %q", c.BaseURL)
+	}
+	if c.DBPath != "other.db" || c.NATSURL != "nats://cluster:4222" || c.JSDir != "jsdata" {
+		t.Fatalf("overrides: %+v", c)
+	}
+	if c.InviteCode != "sesame" {
+		t.Fatalf("InviteCode = %q", c.InviteCode)
+	}
+	if c.MaxBodyBytes != 4096 {
+		t.Fatalf("MaxBodyBytes = %d", c.MaxBodyBytes)
+	}
+	if c.RetentionAge != 3*24*time.Hour {
+		t.Fatalf("RetentionAge = %v", c.RetentionAge)
+	}
+	if c.RetentionMaxBytes != 8<<20 {
+		t.Fatalf("RetentionMaxBytes = %d", c.RetentionMaxBytes)
+	}
+	if c.JSMaxStoreBytes != 64<<20 {
+		t.Fatalf("JSMaxStoreBytes = %d", c.JSMaxStoreBytes)
+	}
+}
+
+func TestFromEnvValidation(t *testing.T) {
+	t.Setenv("NOTIMUX_MAX_BODY_BYTES", "0")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("MAX_BODY_BYTES=0 should error")
+	}
+
+	t.Setenv("NOTIMUX_MAX_BODY_BYTES", "4096")
+	t.Setenv("NOTIMUX_RETENTION_DAYS", "bogus")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("non-numeric RETENTION_DAYS should error")
+	}
+
+	t.Setenv("NOTIMUX_RETENTION_DAYS", "3")
+	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "-1")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("negative JS_MAX_STORE_MB should error")
+	}
+}

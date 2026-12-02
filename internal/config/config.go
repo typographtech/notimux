@@ -1,0 +1,120 @@
+// Package config loads notimux runtime configuration from the environment
+// (ROADMAP.md §9). Flags in cmd/notimux override these values; nothing
+// else reads the environment directly.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Config is the notimux runtime configuration.
+type Config struct {
+	// Addr is the HTTP listen address.
+	Addr string
+
+	// BaseURL is the externally reachable base of this deployment, used to
+	// build the webhook URLs handed to providers (M2+).
+	BaseURL string
+
+	// DBPath is the SQLite database file.
+	DBPath string
+
+	// NATSURL connects to an external NATS cluster. Empty runs an embedded
+	// nats-server in-process — no TCP surface, one binary to deploy.
+	NATSURL string
+
+	// JSDir is the JetStream storage directory for the embedded server.
+	JSDir string
+
+	// InviteCode, when non-empty, gates registration (open otherwise).
+	InviteCode string
+
+	// MaxBodyBytes caps inbound delivery bodies (M3).
+	MaxBodyBytes int64
+
+	// RetentionAge bounds how long a stream's envelopes are retained.
+	RetentionAge time.Duration
+
+	// RetentionMaxBytes bounds a single stream's log size.
+	RetentionMaxBytes int64
+
+	// JSMaxStoreBytes caps the embedded server's total JetStream store
+	// (ROADMAP.md §4), so self-host disk is structurally bounded:
+	// per-stream ceilings bound each stream, and stream caps bound the
+	// count. Zero/absent means the default.
+	JSMaxStoreBytes int64
+}
+
+// FromEnv loads configuration from NOTIMUX_* environment variables,
+// applying defaults for anything unset.
+func FromEnv() (Config, error) {
+	retentionDays, err := envInt64("RETENTION_DAYS", 7)
+	if err != nil {
+		return Config{}, err
+	}
+	retentionMaxMB, err := envInt64("RETENTION_MAX_MB", 256)
+	if err != nil {
+		return Config{}, err
+	}
+	maxBodyBytes, err := envInt64("MAX_BODY_BYTES", 1<<20)
+	if err != nil {
+		return Config{}, err
+	}
+	jsMaxStoreMB, err := envInt64("JS_MAX_STORE_MB", 2048)
+	if err != nil {
+		return Config{}, err
+	}
+
+	c := Config{
+		Addr:              env("ADDR", ":8080"),
+		BaseURL:           strings.TrimRight(env("BASE_URL", "http://localhost:8080"), "/"),
+		DBPath:            env("DB", "notimux.db"),
+		NATSURL:           env("NATS_URL", ""),
+		JSDir:             env("JSDIR", "jetstream"),
+		InviteCode:        env("INVITE_CODE", ""),
+		MaxBodyBytes:      maxBodyBytes,
+		RetentionAge:      time.Duration(retentionDays*24) * time.Hour,
+		RetentionMaxBytes: retentionMaxMB << 20,
+		JSMaxStoreBytes:   jsMaxStoreMB << 20,
+	}
+
+	if maxBodyBytes <= 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_MAX_BODY_BYTES must be positive")
+	}
+	if retentionDays <= 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_RETENTION_DAYS must be positive")
+	}
+	if retentionMaxMB <= 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_RETENTION_MAX_MB must be positive")
+	}
+	if jsMaxStoreMB <= 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_JS_MAX_STORE_MB must be positive")
+	}
+	return c, nil
+}
+
+// env returns the NOTIMUX_<key> environment value, or def when unset or
+// empty.
+func env(key, def string) string {
+	if v, ok := os.LookupEnv("NOTIMUX_" + key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
+// envInt64 parses a NOTIMUX_<key> integer value, or def when unset.
+func envInt64(key string, def int64) (int64, error) {
+	v, ok := os.LookupEnv("NOTIMUX_" + key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("config: NOTIMUX_%s: %w", key, err)
+	}
+	return n, nil
+}

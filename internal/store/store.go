@@ -1,0 +1,132 @@
+// Package store is notimux's SQL metadata layer: accounts, tokens, and —
+// from later milestones — streams, ingest configs, and consumer-owned state
+// (ROADMAP.md §4, §7). M1 targets SQLite via the pure-Go modernc driver
+// (no CGo; keeps the single-static-binary goal); the SQL is kept portable
+// for a future Postgres backend behind the same methods.
+//
+// Timestamps are stored as RFC3339Nano text for portability across engines.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+// Store wraps the metadata database.
+type Store struct {
+	db *sql.DB
+}
+
+// OpenSQLite opens (creating if needed) the SQLite database at path and
+// applies the pragmas notimux relies on.
+func OpenSQLite(ctx context.Context, path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA synchronous=NORMAL",
+	} {
+		if _, err := db.ExecContext(ctx, pragma); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("store: %s: %w", pragma, err)
+		}
+	}
+	return &Store{db: db}, nil
+}
+
+// Close closes the underlying database.
+func (s *Store) Close() error { return s.db.Close() }
+
+// Migrate applies pending embedded migrations in order. Re-running is a
+// no-op.
+func (s *Store) Migrate(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version    INTEGER PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("store: create schema_migrations: %w", err)
+	}
+
+	entries, err := migrationsFS.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if err := s.applyMigration(ctx, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) applyMigration(ctx context.Context, name string) error {
+	// Version is the numeric prefix: "0001_accounts.sql" → 1.
+	base := strings.TrimSuffix(name, ".sql")
+	versionStr, _, ok := strings.Cut(base, "_")
+	if !ok {
+		return fmt.Errorf("store: bad migration name %q", name)
+	}
+	version, err := strconv.Atoi(versionStr)
+	if err != nil {
+		return fmt.Errorf("store: bad migration name %q: %w", name, err)
+	}
+	var applied bool
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) > 0 FROM schema_migrations WHERE version = ?`, version,
+	).Scan(&applied); err != nil {
+		return err
+	}
+	if applied {
+		return nil
+	}
+
+	body, err := migrationsFS.ReadFile("migrations/" + name)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("store: migration %d: %w", version, err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
+		version, formatTime(time.Now()),
+	); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("store: record migration %d: %w", version, err)
+	}
+	return tx.Commit()
+}
+
+// formatTime renders a timestamp for storage.
+func formatTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
+
+// parseTime reads a stored timestamp.
+func parseTime(s string) (time.Time, error) { return time.Parse(time.RFC3339Nano, s) }
