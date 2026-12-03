@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/typograph/notimux/internal/auth"
 )
@@ -100,6 +102,69 @@ func TestAccountTokenLifecycle(t *testing.T) {
 	// Revoking again reports not found (already revoked).
 	if err := st.RevokeToken(ctx, acct.ID, tok.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("double revoke: want ErrNotFound, got %v", err)
+	}
+}
+
+func TestTokenUsageTouchThrottled(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+
+	acct, err := st.CreateAccount(ctx, "hot-token")
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	_, plaintext, err := st.CreateToken(ctx, acct.ID, "default")
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+
+	// First resolve records usage.
+	if _, err := st.AccountByTokenHash(ctx, auth.HashToken(plaintext)); err != nil {
+		t.Fatalf("first resolve: %v", err)
+	}
+	toks, err := st.ListTokens(ctx, acct.ID)
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("list: %v, %d", err, len(toks))
+	}
+	first := toks[0].LastUsedAt
+	if first == nil {
+		t.Fatal("first resolve should record usage")
+	}
+
+	// A second resolve within the touch interval must not rewrite
+	// last_used_at: hot tokens are not a write per request.
+	if _, err := st.AccountByTokenHash(ctx, auth.HashToken(plaintext)); err != nil {
+		t.Fatalf("second resolve: %v", err)
+	}
+	toks, err = st.ListTokens(ctx, acct.ID)
+	if err != nil || len(toks) != 1 {
+		t.Fatalf("list: %v, %d", err, len(toks))
+	}
+	if !toks[0].LastUsedAt.Equal(*first) {
+		t.Fatalf("throttled touch rewrote last_used_at: %v != %v", *toks[0].LastUsedAt, *first)
+	}
+}
+
+func TestTouchNeeded(t *testing.T) {
+	fresh := sql.NullString{String: formatTime(time.Now().Add(-10 * time.Second)), Valid: true}
+	stale := sql.NullString{String: formatTime(time.Now().Add(-2 * time.Minute)), Valid: true}
+	cases := []struct {
+		name string
+		in   sql.NullString
+		want bool
+	}{
+		{"null", sql.NullString{}, true},
+		{"empty", sql.NullString{String: "", Valid: true}, true},
+		{"unparseable", sql.NullString{String: "not-a-time", Valid: true}, true},
+		{"fresh", fresh, false},
+		{"stale", stale, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := touchNeeded(tc.in); got != tc.want {
+				t.Fatalf("touchNeeded(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 

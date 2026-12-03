@@ -92,6 +92,7 @@ func serve(args []string) error {
 		return err
 	}
 	defer st.Close()
+	st.SetLogger(log)
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}

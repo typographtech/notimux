@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,7 +26,16 @@ var migrationsFS embed.FS
 
 // Store wraps the metadata database.
 type Store struct {
-	db *sql.DB
+	db     *sql.DB
+	logger *slog.Logger
+}
+
+// SetLogger sets the store's logger, used for non-fatal diagnostics
+// only. Defaults to slog.Default(). Call before serving.
+func (s *Store) SetLogger(l *slog.Logger) {
+	if l != nil {
+		s.logger = l
+	}
 }
 
 // OpenSQLite opens (creating if needed) the SQLite database at path and
@@ -46,7 +56,7 @@ func OpenSQLite(ctx context.Context, path string) (*Store, error) {
 			return nil, fmt.Errorf("store: %s: %w", pragma, err)
 		}
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, logger: slog.Default()}, nil
 }
 
 // Close closes the underlying database.
@@ -64,7 +74,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
-		return err
+		return fmt.Errorf("store: read migrations dir: %w", err)
 	}
 	names := make([]string, 0, len(entries))
 	for _, e := range entries {
@@ -76,7 +86,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	for _, name := range names {
 		if err := s.applyMigration(ctx, name); err != nil {
-			return err
+			return fmt.Errorf("store: apply migration %q: %w", name, err)
 		}
 	}
 	return nil
@@ -97,7 +107,7 @@ func (s *Store) applyMigration(ctx context.Context, name string) error {
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) > 0 FROM schema_migrations WHERE version = ?`, version,
 	).Scan(&applied); err != nil {
-		return err
+		return fmt.Errorf("store: check migration %d: %w", version, err)
 	}
 	if applied {
 		return nil
@@ -105,11 +115,11 @@ func (s *Store) applyMigration(ctx context.Context, name string) error {
 
 	body, err := migrationsFS.ReadFile("migrations/" + name)
 	if err != nil {
-		return err
+		return fmt.Errorf("store: read migration %q: %w", name, err)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("store: begin migration %d: %w", version, err)
 	}
 	if _, err := tx.ExecContext(ctx, string(body)); err != nil {
 		_ = tx.Rollback()
@@ -122,7 +132,10 @@ func (s *Store) applyMigration(ctx context.Context, name string) error {
 		_ = tx.Rollback()
 		return fmt.Errorf("store: record migration %d: %w", version, err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit migration %d: %w", version, err)
+	}
+	return nil
 }
 
 // formatTime renders a timestamp for storage.

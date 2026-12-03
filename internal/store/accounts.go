@@ -37,14 +37,15 @@ func (s *Store) CreateAccount(ctx context.Context, name string) (core.Account, e
 // reported as auth.ErrUnauthorized.
 func (s *Store) AccountByTokenHash(ctx context.Context, tokenHash string) (core.Principal, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT t.id, a.id, a.name, a.created_at
+		SELECT t.id, a.id, a.name, a.created_at, t.last_used_at
 		FROM tokens t
 		JOIN accounts a ON a.id = t.account_id
 		WHERE t.token_hash = ? AND t.revoked_at IS NULL`,
 		tokenHash,
 	)
 	var tokenID, accountID, accountName, created string
-	if err := row.Scan(&tokenID, &accountID, &accountName, &created); err != nil {
+	var lastUsed sql.NullString
+	if err := row.Scan(&tokenID, &accountID, &accountName, &created, &lastUsed); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return core.Principal{}, auth.ErrUnauthorized
 		}
@@ -55,16 +56,39 @@ func (s *Store) AccountByTokenHash(ctx context.Context, tokenHash string) (core.
 		return core.Principal{}, fmt.Errorf("store: resolve token: %w", err)
 	}
 
-	// Record usage; a failed touch does not fail authentication.
-	if _, err := s.db.ExecContext(ctx,
-		`UPDATE tokens SET last_used_at = ? WHERE id = ?`,
-		formatTime(time.Now()), tokenID,
-	); err != nil {
-		return core.Principal{}, fmt.Errorf("store: touch token: %w", err)
+	// Record usage, throttled — a touch per request would be a write on
+	// every authenticated call. A failed touch is logged and does NOT
+	// fail authentication: a transient SQLITE_BUSY must not log a valid
+	// token out (external review of M1).
+	if touchNeeded(lastUsed) {
+		if _, err := s.db.ExecContext(ctx,
+			`UPDATE tokens SET last_used_at = ? WHERE id = ?`,
+			formatTime(time.Now()), tokenID,
+		); err != nil {
+			s.logger.Warn("token usage touch failed (non-fatal)",
+				"token_id", tokenID, "err", err)
+		}
 	}
 
 	return core.Principal{
 		Account: core.Account{ID: accountID, Name: accountName, CreatedAt: createdAt},
 		TokenID: tokenID,
 	}, nil
+}
+
+// touchInterval throttles last_used_at updates so hot tokens are not
+// written on every authenticated request.
+const touchInterval = time.Minute
+
+// touchNeeded reports whether last_used_at is absent or stale enough to
+// update. An unparseable value counts as needed (the touch self-heals it).
+func touchNeeded(lastUsed sql.NullString) bool {
+	if !lastUsed.Valid || lastUsed.String == "" {
+		return true
+	}
+	t, err := parseTime(lastUsed.String)
+	if err != nil {
+		return true
+	}
+	return time.Since(t) >= touchInterval
 }

@@ -323,6 +323,9 @@ principal authenticated.
 
 - Account creation: per-IP registration rate limit (0.2 req/s, burst 3 →
   429), open by default, invite-gated when `NOTIMUX_INVITE_CODE` is set.
+  The limiter is process-local — single-node enforcement only; a
+  store-backed limiter lands before multi-replica SaaS (tracked in the
+  repo's issues; the invite code remains the stronger public gate).
 - Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
   (`-32025`) with `data.limit: "streams"`.
 - Ingest (M3): per-IP and per-stream rate limits; body ≤ 1 MiB
@@ -410,6 +413,10 @@ Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 `NOTIMUX_MAX_BODY_BYTES`, heartbeat/retry knobs. TLS termination in front
 (caddy/nginx); webhook-out requires `https` callbacks regardless.
 
+**Pre-SaaS checklist:** replace the process-local registration limiter
+with a store-backed one (tracked in the repo's issues) — the one
+stateful exception to the "stateless replicas" claim above.
+
 ---
 
 ## 10. Repository layout
@@ -438,7 +445,7 @@ ROADMAP.md               this document
 | --- | --- |
 | **M0** | **Repo & docs scaffolding (this change):** README, CONTRIBUTING, SECURITY, FORK charter, this ROADMAP, `.gitignore`, `go.mod`, Makefile, CI skeleton, placeholder `cmd/notimux` |
 | **M1** | Core skeleton: envelope package, config, auth (accounts/tokens/invite), SQL store + migrations, NATS wiring (embedded/external, global store ceiling), Log Append dedup window (§2 rule 4), `/v1/agents`, `/v1/tokens` |
-| **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), extension advertisement + draft-era top-level `events` key via `ServerCapabilities.Experimental`, auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over core + ingest-adapter `Configure`/`Rotate` hooks, per-account stream caps (default 20 → `ResourceExhausted`), orphan-stream sweeper; `/v1/streams` REST parity |
+| **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), extension advertisement + draft-era top-level `events` key via `ServerCapabilities.Experimental`, auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over core + ingest-adapter `Configure`/`Rotate` hooks (logging each stream's effective retention/dedup policy at creation), per-account stream caps (default 20 → `ResourceExhausted`), orphan-stream sweeper; `/v1/streams` REST parity |
 | **M3** | Ingest: `/hooks/{stream_id}`, the four webhook adapters with their `Verify` hooks and `ingest_configs` storage, envelope mint (EventID per §2 rule 4), size caps, fast-ack, JetStream publish |
 | **M4** | Poll: `events/list` + `events/poll` end-to-end — cursors, `hasMore`/`nextPollMs`, `maxAgeMs`, `truncated`, delivery-time authz; spec-literal error-code and cursor-edge table tests; e2e via SDK client custom methods |
 | **M5** | Push: the fork (single-commit patch per FORK.md), `events/stream` loop — `active`/`event`/`heartbeat`/`terminated`, cancellation, reconnect-from-cursor; e2e including a real OpenCode manual test. **After M5:** file the upstream field-report proposal anchored to go-sdk#745 |

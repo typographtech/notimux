@@ -70,7 +70,10 @@ func (s *Store) ListTokens(ctx context.Context, accountID string) ([]Token, erro
 		tok.RevokedAt = parseTimePtr(revoked)
 		tokens = append(tokens, tok)
 	}
-	return tokens, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list tokens: %w", err)
+	}
+	return tokens, nil
 }
 
 // RevokeToken revokes one of an account's tokens. A token that does not

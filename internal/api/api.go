@@ -237,6 +237,11 @@ func clientIP(r *http.Request) string {
 
 // ipLimiters rate-limits registration per client IP. Registration is a
 // rare event; the default is deliberately tight.
+//
+// Process-local: enforcement is single-node only until a store-backed
+// limiter lands before multi-replica SaaS (tracked in the repo's issues;
+// see ROADMAP.md §7). Stream-creation caps (ROADMAP.md §7) arrive with
+// the stream tools in M2.
 type ipLimiters struct {
 	mu sync.Mutex
 	m  map[string]*ipEntry
