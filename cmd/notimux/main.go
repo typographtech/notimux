@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -32,6 +33,20 @@ import (
 
 // version is set at build time via -ldflags "-X main.version=...".
 var version = "dev"
+
+// openStore opens the metadata store with secret-at-rest encryption
+// wired: an explicit NOTIMUX_SECRET_KEY (base64, 32 bytes) or the
+// auto-generated key file (ROADMAP.md §8, SECURITY.md).
+func openStore(ctx context.Context, cfg config.Config) (*store.Store, error) {
+	if cfg.SecretKey != "" {
+		key, err := base64.StdEncoding.DecodeString(cfg.SecretKey)
+		if err != nil || len(key) != 32 {
+			return nil, fmt.Errorf("NOTIMUX_SECRET_KEY must be base64 of 32 bytes")
+		}
+		return store.OpenSQLite(ctx, cfg.DBPath, store.WithSecretKey(key))
+	}
+	return store.OpenSQLite(ctx, cfg.DBPath, store.WithSecretKeyFile(cfg.SecretKeyFile))
+}
 
 func main() {
 	if len(os.Args) > 1 {
@@ -91,7 +106,7 @@ func serve(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	st, err := store.OpenSQLite(ctx, cfg.DBPath)
+	st, err := openStore(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -100,6 +115,8 @@ func serve(args []string) error {
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}
+	log.Info("ingest configs encrypted at rest",
+		"key_source", map[bool]string{true: "env", false: "key file"}[cfg.SecretKey != ""])
 
 	busCfg := bus.Config{
 		RetentionAge:      cfg.RetentionAge,

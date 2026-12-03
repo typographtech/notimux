@@ -10,7 +10,10 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 
 	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/ingest"
@@ -23,6 +26,9 @@ var (
 	ErrNotFound = errors.New("streams: no such stream")
 	// ErrLimit reports the per-account stream cap (ROADMAP.md §7).
 	ErrLimit = errors.New("streams: stream limit reached")
+	// ErrRateLimited reports the per-account mutation limit
+	// (ROADMAP.md §7).
+	ErrRateLimited = errors.New("streams: too many stream mutations; slow down")
 	// ErrBadSource reports an unregistered source label.
 	ErrBadSource = errors.New("streams: unknown source")
 )
@@ -55,9 +61,18 @@ type Options struct {
 	Logger *slog.Logger
 }
 
+// Mutation throttling (ROADMAP.md §7): the cap bounds create, but rotate
+// and set_secret are otherwise unbounded writes. Generous for real use;
+// enough to stop a hammering client.
+const (
+	mutationRate  = rate.Limit(0.5) // sustained: one per 2s
+	mutationBurst = 10
+)
+
 // Service manages streams across both faces.
 type Service struct {
-	opts Options
+	opts      Options
+	mutations *accountLimiters
 }
 
 // New creates a stream-management service.
@@ -68,7 +83,40 @@ func New(opts Options) *Service {
 	if opts.MaxPerAccount <= 0 {
 		opts.MaxPerAccount = 20
 	}
-	return &Service{opts: opts}
+	return &Service{opts: opts, mutations: newAccountLimiters(mutationRate, mutationBurst)}
+}
+
+// accountLimiters rate-limits mutations per account. Process-local, like
+// the registration limiter (#1): single-node enforcement until a
+// store-backed limiter lands before multi-replica SaaS.
+type accountLimiters struct {
+	mu    sync.Mutex
+	m     map[string]*rate.Limiter
+	rate  rate.Limit
+	burst int
+}
+
+func newAccountLimiters(r rate.Limit, burst int) *accountLimiters {
+	return &accountLimiters{m: make(map[string]*rate.Limiter), rate: r, burst: burst}
+}
+
+func (l *accountLimiters) Allow(accountID string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	lim, ok := l.m[accountID]
+	if !ok {
+		lim = rate.NewLimiter(l.rate, l.burst)
+		l.m[accountID] = lim
+	}
+	return lim.Allow()
+}
+
+// allowMutation gates a mutating service call per account.
+func (s *Service) allowMutation(owner core.Account) error {
+	if !s.mutations.Allow(owner.ID) {
+		return ErrRateLimited
+	}
+	return nil
 }
 
 // Created is the create_stream result. Secret is shown exactly once and
@@ -85,6 +133,9 @@ type Created struct {
 // configuration, log storage — with the effective policy logged
 // (ROADMAP.md §11, M2).
 func (s *Service) Create(ctx context.Context, owner core.Account, name, source string) (Created, error) {
+	if err := s.allowMutation(owner); err != nil {
+		return Created{}, err
+	}
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > maxNameLen {
 		return Created{}, fmt.Errorf("streams: name must be 1-%d characters", maxNameLen)
@@ -188,6 +239,9 @@ func (s *Service) Get(ctx context.Context, owner core.Account, id string) (Statu
 // shared token (generic; empty clears it). Sources that own their
 // credentials reject it.
 func (s *Service) SetSecret(ctx context.Context, owner core.Account, id, secret string) error {
+	if err := s.allowMutation(owner); err != nil {
+		return err
+	}
 	if len(secret) > 512 {
 		return errors.New("streams: secret too long (max 512 characters)")
 	}
@@ -217,6 +271,9 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id, secret 
 // Rotate replaces a notimux-generated credential; the previous one stays
 // valid for the adapter's grace window (ROADMAP.md §8).
 func (s *Service) Rotate(ctx context.Context, owner core.Account, id string) (ingest.RotateResult, error) {
+	if err := s.allowMutation(owner); err != nil {
+		return ingest.RotateResult{}, err
+	}
 	st, err := s.owned(ctx, owner, id)
 	if err != nil {
 		return ingest.RotateResult{}, err

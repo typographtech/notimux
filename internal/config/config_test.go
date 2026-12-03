@@ -28,6 +28,12 @@ func TestFromEnvDefaults(t *testing.T) {
 	if c.JSMaxStoreBytes != 2048<<20 {
 		t.Fatalf("JSMaxStoreBytes = %d", c.JSMaxStoreBytes)
 	}
+	if c.MaxStreams != 20 {
+		t.Fatalf("MaxStreams = %d", c.MaxStreams)
+	}
+	if c.SecretKey != "" || c.SecretKeyFile != "notimux.db.key" {
+		t.Fatalf("secret key defaults: %q, %q", c.SecretKey, c.SecretKeyFile)
+	}
 }
 
 func TestFromEnvOverrides(t *testing.T) {
@@ -41,6 +47,8 @@ func TestFromEnvOverrides(t *testing.T) {
 	t.Setenv("NOTIMUX_RETENTION_DAYS", "3")
 	t.Setenv("NOTIMUX_RETENTION_MAX_MB", "8")
 	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "64")
+	t.Setenv("NOTIMUX_SECRET_KEY", "aGVsbG8=")
+	t.Setenv("NOTIMUX_SECRET_KEY_FILE", "/keys/notimux.key")
 
 	c, err := FromEnv()
 	if err != nil {

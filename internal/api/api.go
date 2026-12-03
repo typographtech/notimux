@@ -324,6 +324,8 @@ func (s *Server) streamError(w http.ResponseWriter, r *http.Request, err error) 
 	case errors.Is(err, streams.ErrLimit):
 		// REST face of the MCP ResourceExhausted condition (ROADMAP §7).
 		writeError(w, http.StatusTooManyRequests, err.Error())
+	case errors.Is(err, streams.ErrRateLimited):
+		writeError(w, http.StatusTooManyRequests, err.Error())
 	default:
 		s.serverError(w, r, err)
 	}

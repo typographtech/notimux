@@ -9,6 +9,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"database/sql"
 	"embed"
 	"fmt"
@@ -28,6 +29,7 @@ var migrationsFS embed.FS
 type Store struct {
 	db     *sql.DB
 	logger *slog.Logger
+	gcm    cipher.AEAD // nil when no secret key was configured
 }
 
 // SetLogger sets the store's logger, used for non-fatal diagnostics
@@ -39,8 +41,16 @@ func (s *Store) SetLogger(l *slog.Logger) {
 }
 
 // OpenSQLite opens (creating if needed) the SQLite database at path and
-// applies the pragmas notimux relies on.
-func OpenSQLite(ctx context.Context, path string) (*Store, error) {
+// applies the pragmas notimux relies on. Options configure secret-at-rest
+// encryption for ingestion configs (ROADMAP.md §8).
+func OpenSQLite(ctx context.Context, path string, opts ...Option) (*Store, error) {
+	var openOpts openOptions
+	for _, opt := range opts {
+		if err := opt(&openOpts); err != nil {
+			return nil, err
+		}
+	}
+
 	db, err := sql.Open("sqlite", "file:"+path)
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
@@ -56,7 +66,17 @@ func OpenSQLite(ctx context.Context, path string) (*Store, error) {
 			return nil, fmt.Errorf("store: %s: %w", pragma, err)
 		}
 	}
-	return &Store{db: db, logger: slog.Default()}, nil
+
+	st := &Store{db: db, logger: slog.Default()}
+	if openOpts.secretKey != nil {
+		gcm, err := newGCM(openOpts.secretKey)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("store: init secret cipher: %w", err)
+		}
+		st.gcm = gcm
+	}
+	return st, nil
 }
 
 // Close closes the underlying database.

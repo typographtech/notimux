@@ -326,6 +326,9 @@ principal authenticated.
   The limiter is process-local — single-node enforcement only; a
   store-backed limiter lands before multi-replica SaaS (#1; the invite
   code remains the stronger public gate).
+- Stream mutations (create/set_secret/rotate): per-account rate limit
+  (0.5 req/s sustained, burst 10 → 429 / tool error). Same
+  process-local caveat as above.
 - Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
   (`-32025`) with `data.limit: "streams"`.
 - Ingest (M3): per-IP and per-stream rate limits; body ≤ 1 MiB
@@ -347,6 +350,12 @@ as `Blob`, config edition:
 streams:        id · owner_account · name · source · meta_policy · created_at   (core fields)
 ingest_configs: stream_id · data JSON                                          (adapter-owned schema)
 ```
+
+Ingestion configs hold recoverable HMAC secrets, so they are encrypted at
+rest by the store layer (AES-256-GCM; key from `NOTIMUX_SECRET_KEY` or
+the auto-generated `<db>.key` file — SECURITY.md). Hashing is not an
+option: verification needs the bytes. The SaaS path binds the same
+mechanism to a KMS.
 
 Adapters define their lifecycle through three hooks:
 
@@ -410,8 +419,10 @@ stored as-is (encryption at rest is future work, §14).
 Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 (sqlite path / Postgres DSN), `NOTIMUX_NATS_URL` (empty = embedded),
 `NOTIMUX_JSDIR`, `NOTIMUX_INVITE_CODE`, `NOTIMUX_RETENTION_*`,
-`NOTIMUX_MAX_BODY_BYTES`, heartbeat/retry knobs. TLS termination in front
-(caddy/nginx); webhook-out requires `https` callbacks regardless.
+`NOTIMUX_MAX_BODY_BYTES`, `NOTIMUX_SECRET_KEY` (base64, 32 bytes) or
+`NOTIMUX_SECRET_KEY_FILE` (auto-generated default `<db>.key`),
+heartbeat/retry knobs. TLS termination in front (caddy/nginx);
+webhook-out requires `https` callbacks regardless.
 
 **Pre-SaaS checklist:** replace the process-local registration limiter
 with a store-backed one (#1) — the one stateful exception to the
@@ -501,7 +512,8 @@ ROADMAP.md               this document
 
 OAuth 2.1 for MCP authorization (bearer tokens now) · stream sharing/ACLs
 between accounts (ownership is the whole model in v1) · quotas/metering/
-billing · secret encryption at rest · email digest / mobile push / dashboard
+billing · email digest / mobile push / dashboard
 consumers · inbound email/SMS adapters · Server Card publication ·
 no-expiry webhook TTLs. Each of these is expressible later as exactly one
-package on the correct side of the spine.
+package on the correct side of the spine. (Secret encryption at rest was
+on this list; it shipped with the M2 review patch — ROADMAP §8.)

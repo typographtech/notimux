@@ -50,6 +50,13 @@ type Config struct {
 
 	// MaxStreams caps streams per account (ROADMAP.md §7). Default 20.
 	MaxStreams int64
+
+	// SecretKey (base64, 32 bytes) encrypts ingestion configs at rest
+	// (ROADMAP.md §8). Overrides SecretKeyFile.
+	SecretKey string
+	// SecretKeyFile holds the AES key; auto-generated (0600) on first
+	// use. Defaults to DBPath + ".key".
+	SecretKeyFile string
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -88,6 +95,8 @@ func FromEnv() (Config, error) {
 		RetentionMaxBytes: retentionMaxMB << 20,
 		JSMaxStoreBytes:   jsMaxStoreMB << 20,
 		MaxStreams:        maxStreams,
+		SecretKey:         env("SECRET_KEY", ""),
+		SecretKeyFile:     env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
 	}
 
 	if maxBodyBytes <= 0 {

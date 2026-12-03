@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/typograph/notimux/internal/auth"
+	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/ingest"
 	"github.com/typograph/notimux/internal/store"
@@ -209,6 +212,50 @@ func TestMCPToolsOverHTTP(t *testing.T) {
 		Arguments: map[string]any{"stream_id": streamID},
 	}); err != nil || !res.IsError {
 		t.Fatalf("get_stream after delete should fail: err=%v res=%+v", err, res)
+	}
+}
+
+func TestPrincipalPaths(t *testing.T) {
+	// Every principal path is fail-closed: the context the middleware
+	// injects, the Extra.Header fallback, and neither. (External review of
+	// M2: make it impossible to call tools without a validated principal
+	// — provably, not by assertion.)
+	ctx := context.Background()
+	_, st := newTestStack(t, Options{})
+	acct, err := st.CreateAccount(ctx, "principal-probe")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	_, token, err := st.CreateToken(ctx, acct.ID, "default")
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	s := &Server{opts: Options{Store: st}}
+
+	// Path 1: middleware-injected context principal — used directly.
+	injected := auth.WithPrincipal(ctx, core.Principal{Account: acct})
+	got, err := s.principal(injected, &mcp.CallToolRequest{})
+	if err != nil || got.ID != acct.ID {
+		t.Fatalf("ctx path: %v, %v", got, err)
+	}
+
+	// Path 2: header fallback — resolves a valid token from Extra.Header.
+	req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: http.Header{}}}
+	req.Extra.Header.Set("Authorization", "Bearer "+token)
+	got, err = s.principal(ctx, req)
+	if err != nil || got.ID != acct.ID {
+		t.Fatalf("header path: %v, %v", got, err)
+	}
+
+	// Path 3: garbage header — fail closed.
+	req.Extra.Header.Set("Authorization", "Bearer ntmx_garbage")
+	if _, err := s.principal(ctx, req); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("garbage header: want ErrUnauthorized, got %v", err)
+	}
+
+	// Path 4: neither context nor header — fail closed.
+	if _, err := s.principal(ctx, &mcp.CallToolRequest{}); !errors.Is(err, auth.ErrUnauthorized) {
+		t.Fatalf("no credentials: want ErrUnauthorized, got %v", err)
 	}
 }
 

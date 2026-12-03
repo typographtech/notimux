@@ -30,6 +30,17 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
 - **Event payloads are untrusted data throughout** (per the MCP Events
   spec): they are never parsed by the core, never rendered or executed
   server-side, and consumers treat them as tool-result-grade input.
+- **Ingestion credentials at rest:** adapter-owned configs (the HMAC
+  secrets upstream providers sign with) are encrypted with AES-256-GCM
+  before storage. The key comes from `NOTIMUX_SECRET_KEY` (base64, 32
+  bytes) or a key file (default `<db>.key`, auto-generated with 0600
+  permissions). These secrets must be recoverable — HMAC verification
+  needs the actual bytes — so encryption, not hashing, is the only
+  option. **Back up the key file together with the database: a database
+  restored without its key cannot decrypt stored stream credentials.**
+  Rows written before encryption was enabled are read through unchanged
+  and re-seal on their next write. The SaaS path can bind the same
+  mechanism to a KMS.
 - **The core is content-blind by design** (ROADMAP §2), which keeps the
   blast radius of any payload-borne attack small: notimux stores bytes and
   relays them; interpretation happens in consumers.

@@ -69,8 +69,13 @@ func New(opts Options) *Server {
 }
 
 // Handler serves the MCP Streamable HTTP endpoint behind bearer-token
-// authentication: the middleware resolves the principal and carries it in
-// the request context.
+// authentication: the middleware resolves the principal and carries it
+// in the request context, and the SDK derives its session contexts from
+// the HTTP request (connectStreamable(req.Context(), ...)), so tool
+// handlers receive the principal directly. The Extra.Header fallback in
+// principal covers paths the middleware cannot see — both paths fail
+// closed. Unauthenticated requests are rejected at the handshake; see
+// TestMCPRequiresAuth and TestPrincipalPaths.
 func (s *Server) Handler() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, nil)
 	return auth.Middleware(s.opts.Store)(h)

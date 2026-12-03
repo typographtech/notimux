@@ -185,6 +185,26 @@ func TestValidationAndSources(t *testing.T) {
 	}
 }
 
+func TestMutationRateLimit(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := testService(t, 100)
+	owner := account(t, st, "hammer")
+
+	// The burst (10) is consumed by creates; the 11th mutation within the
+	// window is rejected — while reads stay unaffected.
+	for i := 0; i < mutationBurst; i++ {
+		if _, err := svc.Create(ctx, owner, "s", "generic"); err != nil {
+			t.Fatalf("create %d: %v", i, err)
+		}
+	}
+	if _, err := svc.Create(ctx, owner, "overflow", "generic"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("create beyond burst: want ErrRateLimited, got %v", err)
+	}
+	if items, err := svc.List(ctx, owner); err != nil || len(items) != mutationBurst {
+		t.Fatalf("list should be unaffected: %v, %d", err, len(items))
+	}
+}
+
 func TestStripeSetSecretFlow(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := testService(t, 20)

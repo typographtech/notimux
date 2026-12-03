@@ -83,19 +83,30 @@ func (s *Store) CountStreamsByOwner(ctx context.Context, owner string) (int64, e
 }
 
 // SetIngestConfig stores a stream's adapter-owned config (upsert). The
-// data is opaque to the store (ROADMAP.md §8).
+// data is opaque to the store (ROADMAP.md §8); with a secret key
+// configured, it is encrypted at rest (ROADMAP.md §8, SECURITY.md).
 func (s *Store) SetIngestConfig(ctx context.Context, streamID string, data json.RawMessage) error {
+	stored := string(data)
+	if s.gcm != nil {
+		sealed, err := sealConfig(s.gcm, data)
+		if err != nil {
+			return fmt.Errorf("store: seal ingest config: %w", err)
+		}
+		stored = sealed
+	}
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO ingest_configs (stream_id, data) VALUES (?, ?)
 		ON CONFLICT (stream_id) DO UPDATE SET data = excluded.data`,
-		streamID, string(data),
+		streamID, stored,
 	); err != nil {
 		return fmt.Errorf("store: set ingest config: %w", err)
 	}
 	return nil
 }
 
-// GetIngestConfig reads a stream's adapter-owned config.
+// GetIngestConfig reads a stream's adapter-owned config, decrypting when
+// a secret key is configured. Rows without the encryption prefix (stored
+// before encryption was enabled) pass through unchanged.
 func (s *Store) GetIngestConfig(ctx context.Context, streamID string) (json.RawMessage, error) {
 	var data string
 	if err := s.db.QueryRowContext(ctx,
@@ -105,6 +116,13 @@ func (s *Store) GetIngestConfig(ctx context.Context, streamID string) (json.RawM
 			return nil, ErrNotFound
 		}
 		return nil, fmt.Errorf("store: get ingest config: %w", err)
+	}
+	if s.gcm != nil {
+		plaintext, err := openConfig(s.gcm, data)
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(plaintext), nil
 	}
 	return json.RawMessage(data), nil
 }
