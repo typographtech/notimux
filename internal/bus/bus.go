@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +53,20 @@ type Config struct {
 // provider retry storms; beyond it, at-least-once plus consumer-side
 // EventID dedup takes over.
 const defaultDuplicateWindow = 24 * time.Hour
+
+// EffectiveDuplicateWindow returns the window actually applied to
+// provisioned streams, after the retention clamp — dedup only has
+// meaning against envelopes still retained (ROADMAP.md §2 rule 4).
+func (c Config) EffectiveDuplicateWindow() time.Duration {
+	w := c.DuplicateWindow
+	if w <= 0 {
+		w = defaultDuplicateWindow
+	}
+	if c.RetentionAge > 0 && w > c.RetentionAge {
+		w = c.RetentionAge
+	}
+	return w
+}
 
 // read limits for Log.Read.
 const (
@@ -146,8 +161,12 @@ func (b *Bus) Close() error {
 	return err
 }
 
-func streamName(streamID string) string { return "ntx-" + streamID }
+func streamName(streamID string) string { return streamNamePrefix + streamID }
 func subject(streamID string) string    { return "evt." + streamID }
+
+// streamNamePrefix namespaces notimux's JetStream streams. The sweeper
+// strips it to recover notimux stream IDs.
+const streamNamePrefix = "ntx-"
 
 // ensure returns the provisioned JetStream stream for a notimux stream,
 // provisioning it idempotently on first use.
@@ -159,16 +178,7 @@ func (b *Bus) ensure(ctx context.Context, streamID string) (jetstream.Stream, er
 		return s, nil
 	}
 
-	window := b.cfg.DuplicateWindow
-	if window <= 0 {
-		window = defaultDuplicateWindow
-	}
-	// The server requires the duplicate window to fit within the
-	// stream's retention age — and it must: dedup is only meaningful
-	// against envelopes still retained.
-	if b.cfg.RetentionAge > 0 && window > b.cfg.RetentionAge {
-		window = b.cfg.RetentionAge
-	}
+	window := b.cfg.EffectiveDuplicateWindow()
 	s, err := b.js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name:      streamName(streamID),
 		Subjects:  []string{subject(streamID)},
@@ -366,6 +376,23 @@ func (b *Bus) DeleteStream(ctx context.Context, streamID string) error {
 		return fmt.Errorf("bus: delete stream %s: %w", streamID, err)
 	}
 	return nil
+}
+
+// Streams implements core.Log: it lists the notimux stream IDs with
+// provisioned JetStream storage (the sweeper side of the orphan
+// reconciliation, ROADMAP.md §4).
+func (b *Bus) Streams(ctx context.Context) ([]string, error) {
+	l := b.js.ListStreams(ctx)
+	ids := []string{}
+	for info := range l.Info() {
+		if id, ok := strings.CutPrefix(info.Config.Name, streamNamePrefix); ok {
+			ids = append(ids, id)
+		}
+	}
+	if err := l.Err(); err != nil {
+		return nil, fmt.Errorf("bus: list streams: %w", err)
+	}
+	return ids, nil
 }
 
 func readConsumerName() (string, error) {

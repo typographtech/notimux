@@ -47,6 +47,9 @@ type Config struct {
 	// per-stream ceilings bound each stream, and stream caps bound the
 	// count. Zero/absent means the default.
 	JSMaxStoreBytes int64
+
+	// MaxStreams caps streams per account (ROADMAP.md §7). Default 20.
+	MaxStreams int64
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -68,6 +71,10 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxStreams, err := envInt64("MAX_STREAMS", 20)
+	if err != nil {
+		return Config{}, err
+	}
 
 	c := Config{
 		Addr:              env("ADDR", ":8080"),
@@ -80,6 +87,7 @@ func FromEnv() (Config, error) {
 		RetentionAge:      time.Duration(retentionDays*24) * time.Hour,
 		RetentionMaxBytes: retentionMaxMB << 20,
 		JSMaxStoreBytes:   jsMaxStoreMB << 20,
+		MaxStreams:        maxStreams,
 	}
 
 	if maxBodyBytes <= 0 {
@@ -93,6 +101,9 @@ func FromEnv() (Config, error) {
 	}
 	if jsMaxStoreMB <= 0 {
 		return Config{}, fmt.Errorf("config: NOTIMUX_JS_MAX_STORE_MB must be positive")
+	}
+	if maxStreams <= 0 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_MAX_STREAMS must be positive")
 	}
 	return c, nil
 }

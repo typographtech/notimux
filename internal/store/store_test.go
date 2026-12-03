@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -34,8 +35,8 @@ func TestMigrateIdempotent(t *testing.T) {
 	if err := st.db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count: %v", err)
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 applied migrations, got %d", count)
+	if count != 3 {
+		t.Fatalf("expected 3 applied migrations, got %d", count)
 	}
 }
 
@@ -165,6 +166,76 @@ func TestTouchNeeded(t *testing.T) {
 				t.Fatalf("touchNeeded(%v) = %v, want %v", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStreamLifecycle(t *testing.T) {
+	ctx := context.Background()
+	st := testStore(t)
+
+	alice, _ := st.CreateAccount(ctx, "alice")
+	s1, err := st.CreateStream(ctx, alice.ID, "hooks", "github")
+	if err != nil {
+		t.Fatalf("create stream: %v", err)
+	}
+	s2, _ := st.CreateStream(ctx, alice.ID, "pings", "generic")
+	if s1.ID == s2.ID {
+		t.Fatal("stream IDs should be distinct")
+	}
+
+	// Ingest config roundtrip — stored opaque.
+	data := json.RawMessage(`{"secret":"abc"}`)
+	if err := st.SetIngestConfig(ctx, s1.ID, data); err != nil {
+		t.Fatalf("set config: %v", err)
+	}
+	got, err := st.GetIngestConfig(ctx, s1.ID)
+	if err != nil || string(got) != string(data) {
+		t.Fatalf("config roundtrip: %q, %v", got, err)
+	}
+	if _, err := st.GetIngestConfig(ctx, s2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing config: want ErrNotFound, got %v", err)
+	}
+
+	// Upsert replaces.
+	if err := st.SetIngestConfig(ctx, s1.ID, json.RawMessage(`{"secret":"xyz"}`)); err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	got, _ = st.GetIngestConfig(ctx, s1.ID)
+	if string(got) != `{"secret":"xyz"}` {
+		t.Fatalf("upsert did not replace: %q", got)
+	}
+
+	// Owner-scoped queries.
+	n, err := st.CountStreamsByOwner(ctx, alice.ID)
+	if err != nil || n != 2 {
+		t.Fatalf("count: %d, %v", n, err)
+	}
+	list, err := st.ListStreamsByOwner(ctx, alice.ID)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list: %v, %d", err, len(list))
+	}
+
+	// Foreign delete is indistinguishable from missing.
+	bob, _ := st.CreateAccount(ctx, "bob")
+	if err := st.DeleteStream(ctx, bob.ID, s1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign delete: want ErrNotFound, got %v", err)
+	}
+	if err := st.DeleteStream(ctx, alice.ID, s1.ID); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	if _, err := st.GetStream(ctx, s1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get after delete: %v", err)
+	}
+
+	// The ingest config cascaded away with its stream.
+	if _, err := st.GetIngestConfig(ctx, s1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("config should cascade with stream: %v", err)
+	}
+
+	// Sweeper side: all remaining IDs.
+	ids, err := st.ListStreamIDs(ctx)
+	if err != nil || len(ids) != 1 || ids[0] != s2.ID {
+		t.Fatalf("stream ids: %v, %v", ids, err)
 	}
 }
 

@@ -66,14 +66,20 @@ func CheckInvite(provided, want string) bool {
 	return subtle.ConstantTimeCompare([]byte(provided), []byte(want)) == 1
 }
 
-// BearerToken extracts a bearer token from an Authorization header.
-func BearerToken(r *http.Request) (string, bool) {
-	rest, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+// BearerFromHeader extracts a bearer token from an Authorization header
+// value.
+func BearerFromHeader(header string) (string, bool) {
+	rest, ok := strings.CutPrefix(header, "Bearer ")
 	if !ok {
 		return "", false
 	}
 	rest = strings.TrimSpace(rest)
 	return rest, rest != ""
+}
+
+// BearerToken extracts a bearer token from a request.
+func BearerToken(r *http.Request) (string, bool) {
+	return BearerFromHeader(r.Header.Get("Authorization"))
 }
 
 // Resolver resolves a token hash to its account. It is implemented by the

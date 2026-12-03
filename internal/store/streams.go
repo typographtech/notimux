@@ -1,0 +1,167 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/typograph/notimux/internal/auth"
+	"github.com/typograph/notimux/internal/core"
+)
+
+// CreateStream inserts a stream row owned by owner.
+func (s *Store) CreateStream(ctx context.Context, owner, name, source string) (core.Stream, error) {
+	id, err := auth.NewID("strm")
+	if err != nil {
+		return core.Stream{}, err
+	}
+	now := time.Now().UTC()
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO streams (id, owner_account, name, source, meta_policy, created_at)
+		 VALUES (?, ?, ?, ?, 'standard', ?)`,
+		id, owner, name, source, formatTime(now),
+	); err != nil {
+		return core.Stream{}, fmt.Errorf("store: create stream: %w", err)
+	}
+	return core.Stream{
+		ID:           id,
+		OwnerAccount: owner,
+		Name:         name,
+		Source:       source,
+		MetaPolicy:   "standard",
+		CreatedAt:    now,
+	}, nil
+}
+
+// GetStream fetches a stream by ID.
+func (s *Store) GetStream(ctx context.Context, id string) (core.Stream, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, owner_account, name, source, meta_policy, created_at
+		FROM streams WHERE id = ?`, id,
+	)
+	return scanStream(row)
+}
+
+// ListStreamsByOwner returns the owner's streams, newest first.
+func (s *Store) ListStreamsByOwner(ctx context.Context, owner string) ([]core.Stream, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, owner_account, name, source, meta_policy, created_at
+		FROM streams WHERE owner_account = ?
+		ORDER BY created_at DESC, id DESC`, owner,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("store: list streams: %w", err)
+	}
+	defer rows.Close()
+
+	var streams []core.Stream
+	for rows.Next() {
+		st, err := scanStream(rows)
+		if err != nil {
+			return nil, err
+		}
+		streams = append(streams, st)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: list streams: %w", err)
+	}
+	return streams, nil
+}
+
+// CountStreamsByOwner counts the owner's streams.
+func (s *Store) CountStreamsByOwner(ctx context.Context, owner string) (int64, error) {
+	var n int64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM streams WHERE owner_account = ?`, owner,
+	).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count streams: %w", err)
+	}
+	return n, nil
+}
+
+// SetIngestConfig stores a stream's adapter-owned config (upsert). The
+// data is opaque to the store (ROADMAP.md §8).
+func (s *Store) SetIngestConfig(ctx context.Context, streamID string, data json.RawMessage) error {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO ingest_configs (stream_id, data) VALUES (?, ?)
+		ON CONFLICT (stream_id) DO UPDATE SET data = excluded.data`,
+		streamID, string(data),
+	); err != nil {
+		return fmt.Errorf("store: set ingest config: %w", err)
+	}
+	return nil
+}
+
+// GetIngestConfig reads a stream's adapter-owned config.
+func (s *Store) GetIngestConfig(ctx context.Context, streamID string) (json.RawMessage, error) {
+	var data string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT data FROM ingest_configs WHERE stream_id = ?`, streamID,
+	).Scan(&data); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("store: get ingest config: %w", err)
+	}
+	return json.RawMessage(data), nil
+}
+
+// DeleteStream deletes a stream owned by owner. A stream that does not
+// exist or belongs to another account reports ErrNotFound — callers
+// cannot distinguish foreign streams from missing ones. The SQL row goes
+// first; log storage follows, and the lifecycle sweeper catches crash
+// windows (ROADMAP.md §4).
+func (s *Store) DeleteStream(ctx context.Context, owner, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM streams WHERE id = ? AND owner_account = ?`, id, owner,
+	)
+	if err != nil {
+		return fmt.Errorf("store: delete stream: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("store: delete stream: %w", err)
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListStreamIDs returns every stream ID — the SQL side of the lifecycle
+// sweeper.
+func (s *Store) ListStreamIDs(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM streams`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list stream ids: %w", err)
+	}
+	defer rows.Close()
+
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("store: list stream ids: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func scanStream(row interface{ Scan(...any) error }) (core.Stream, error) {
+	var st core.Stream
+	var created string
+	if err := row.Scan(&st.ID, &st.OwnerAccount, &st.Name, &st.Source, &st.MetaPolicy, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Stream{}, ErrNotFound
+		}
+		return core.Stream{}, fmt.Errorf("store: scan stream: %w", err)
+	}
+	createdAt, err := parseTime(created)
+	if err != nil {
+		return core.Stream{}, fmt.Errorf("store: scan stream: %w", err)
+	}
+	st.CreatedAt = createdAt
+	return st, nil
+}

@@ -264,6 +264,51 @@ func TestAppendMintsEmptyEventID(t *testing.T) {
 	}
 }
 
+func TestStreamsListing(t *testing.T) {
+	ctx := context.Background()
+	b := testBus(t)
+
+	mustAppend(t, b, "strm_a", "evt_1", []byte("one"))
+	mustAppend(t, b, "strm_b", "evt_2", []byte("two"))
+
+	ids, err := b.Streams(ctx)
+	if err != nil {
+		t.Fatalf("streams: %v", err)
+	}
+	if len(ids) != 2 {
+		t.Fatalf("got %d stream IDs, want 2: %v", len(ids), ids)
+	}
+	set := map[string]bool{}
+	for _, id := range ids {
+		set[id] = true
+	}
+	if !set["strm_a"] || !set["strm_b"] {
+		t.Fatalf("unexpected IDs: %v", ids)
+	}
+
+	if err := b.DeleteStream(ctx, "strm_a"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	ids, err = b.Streams(ctx)
+	if err != nil || len(ids) != 1 || ids[0] != "strm_b" {
+		t.Fatalf("after delete: %v, %v", ids, err)
+	}
+}
+
+func TestEffectiveDuplicateWindow(t *testing.T) {
+	if got := (Config{}).EffectiveDuplicateWindow(); got != 24*time.Hour {
+		t.Fatalf("default window = %v", got)
+	}
+	if got := (Config{DuplicateWindow: time.Hour}).EffectiveDuplicateWindow(); got != time.Hour {
+		t.Fatalf("explicit window = %v", got)
+	}
+	// The retention clamp (M1 test finding): dedup only has meaning
+	// against retained envelopes.
+	if got := (Config{DuplicateWindow: 24 * time.Hour, RetentionAge: time.Hour}).EffectiveDuplicateWindow(); got != time.Hour {
+		t.Fatalf("clamped window = %v", got)
+	}
+}
+
 func TestConcurrentAppend(t *testing.T) {
 	ctx := context.Background()
 	b := testBus(t)

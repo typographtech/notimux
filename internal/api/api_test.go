@@ -12,7 +12,10 @@ import (
 	"testing"
 
 	"github.com/typograph/notimux/internal/config"
+	"github.com/typograph/notimux/internal/core/logtest"
+	"github.com/typograph/notimux/internal/ingest"
 	"github.com/typograph/notimux/internal/store"
+	"github.com/typograph/notimux/internal/streams"
 )
 
 func newTestServer(t *testing.T, invite string) http.Handler {
@@ -26,7 +29,15 @@ func newTestServer(t *testing.T, invite string) http.Handler {
 	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	srv := New(config.Config{InviteCode: invite}, st, slog.New(slog.DiscardHandler))
+	svc := streams.New(streams.Options{
+		Store:         st,
+		Log:           logtest.NewMem(),
+		Registry:      ingest.NewRegistry(ingest.GitHubAdapter{}, ingest.StripeAdapter{}, ingest.SWHAdapter{}, ingest.GenericAdapter{}),
+		BaseURL:       "https://hooks.example.com",
+		MaxPerAccount: 20,
+		Logger:        slog.New(slog.DiscardHandler),
+	})
+	srv := New(config.Config{InviteCode: invite}, st, svc, slog.New(slog.DiscardHandler))
 	return srv.Handler()
 }
 
@@ -217,5 +228,119 @@ func TestHealth(t *testing.T) {
 	h := newTestServer(t, "")
 	if w := authed(t, h, http.MethodGet, "/healthz", "", ""); w.Code != http.StatusOK {
 		t.Fatalf("healthz: status = %d", w.Code)
+	}
+}
+
+func TestStreamRoutesParity(t *testing.T) {
+	h := newTestServer(t, "")
+	_, _, token := register(t, h, "stream-owner", "")
+
+	// Create.
+	w := authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"my hooks","source":"github"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create stream: status = %d, body %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Stream struct {
+			StreamID string `json:"stream_id"`
+		} `json:"stream"`
+		WebhookURL string `json:"webhook_url"`
+		Secret     string `json:"secret"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	if created.Stream.StreamID == "" || created.WebhookURL == "" || created.Secret == "" {
+		t.Fatalf("create stream body: %s", w.Body.String())
+	}
+	streamID := created.Stream.StreamID
+
+	// List shows it, without the secret.
+	w = authed(t, h, http.MethodGet, "/v1/streams", token, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), streamID) {
+		t.Fatalf("list streams: %d %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), created.Secret) {
+		t.Fatal("list output leaks the secret")
+	}
+
+	// Get.
+	w = authed(t, h, http.MethodGet, "/v1/streams/"+streamID, token, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"secret_set":true`) {
+		t.Fatalf("get stream: %d %s", w.Code, w.Body.String())
+	}
+
+	// Rotate returns a new secret once.
+	w = authed(t, h, http.MethodPost, "/v1/streams/"+streamID+"/rotate", token, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("rotate: status = %d", w.Code)
+	}
+	var rotated map[string]string
+	_ = json.Unmarshal(w.Body.Bytes(), &rotated)
+	if rotated["secret"] == "" || rotated["secret"] == created.Secret {
+		t.Fatalf("rotate returned no new secret: %s", w.Body.String())
+	}
+
+	// Stripe-style set secret on a stripe stream.
+	w = authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"pay","source":"stripe"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create stripe stream: %d", w.Code)
+	}
+	var stripe struct {
+		Stream struct {
+			StreamID string `json:"stream_id"`
+		} `json:"stream"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &stripe)
+	w = authed(t, h, http.MethodPost, "/v1/streams/"+stripe.Stream.StreamID+"/secret", token, `{"secret":"whsec_stripe_x"}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("set secret: status = %d", w.Code)
+	}
+
+	// Errors: bad source 400, unknown stream 404, unauthenticated 401.
+	if w := authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"x","source":"pigeon"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad source: status = %d", w.Code)
+	}
+	if w := authed(t, h, http.MethodGet, "/v1/streams/strm_missing", token, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown stream: status = %d", w.Code)
+	}
+	if w := authed(t, h, http.MethodGet, "/v1/streams", "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated list: status = %d", w.Code)
+	}
+
+	// Delete.
+	if w := authed(t, h, http.MethodDelete, "/v1/streams/"+streamID, token, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete: status = %d", w.Code)
+	}
+	if w := authed(t, h, http.MethodGet, "/v1/streams/"+streamID, token, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("get after delete: status = %d", w.Code)
+	}
+}
+
+func TestStreamOwnershipAcrossAccounts(t *testing.T) {
+	h := newTestServer(t, "")
+	_, _, alice := register(t, h, "alice", "")
+	_, _, bob := register(t, h, "bob", "")
+
+	w := authed(t, h, http.MethodPost, "/v1/streams", alice, `{"name":"alice only","source":"generic"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d", w.Code)
+	}
+	var created struct {
+		Stream struct {
+			StreamID string `json:"stream_id"`
+		} `json:"stream"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+
+	// Bob cannot see, modify, or delete Alice's stream — all 404.
+	id := created.Stream.StreamID
+	if w := authed(t, h, http.MethodGet, "/v1/streams/"+id, bob, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("bob get: %d", w.Code)
+	}
+	if w := authed(t, h, http.MethodDelete, "/v1/streams/"+id, bob, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("bob delete: %d", w.Code)
+	}
+	// And Bob's list does not include it.
+	if w := authed(t, h, http.MethodGet, "/v1/streams", bob, ""); strings.Contains(w.Body.String(), id) {
+		t.Fatal("bob's list should not contain alice's stream")
 	}
 }

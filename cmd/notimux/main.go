@@ -23,7 +23,11 @@ import (
 	"github.com/typograph/notimux/internal/api"
 	"github.com/typograph/notimux/internal/bus"
 	"github.com/typograph/notimux/internal/config"
+	notimuxmcp "github.com/typograph/notimux/internal/consumers/mcp"
+	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/lifecycle"
 	"github.com/typograph/notimux/internal/store"
+	"github.com/typograph/notimux/internal/streams"
 )
 
 // version is set at build time via -ldflags "-X main.version=...".
@@ -118,9 +122,49 @@ func serve(args []string) error {
 	}
 	defer b.Close()
 
+	// Stream management: one service behind two faces (MCP tools and
+	// /v1/streams REST), over the adapter registry for ingestion
+	// credentials (ROADMAP.md §7–§8).
+	registry := ingest.NewRegistry(
+		ingest.GitHubAdapter{},
+		ingest.StripeAdapter{},
+		ingest.SWHAdapter{},
+		ingest.GenericAdapter{},
+	)
+	svc := streams.New(streams.Options{
+		Store:         st,
+		Log:           b,
+		Registry:      registry,
+		BaseURL:       cfg.BaseURL,
+		MaxPerAccount: cfg.MaxStreams,
+		Policy: streams.Policy{
+			RetentionAge:      busCfg.RetentionAge,
+			RetentionMaxBytes: busCfg.RetentionMaxBytes,
+			DuplicateWindow:   busCfg.EffectiveDuplicateWindow(),
+		},
+		Logger: log,
+	})
+
+	// The lifecycle sweeper reconciles log storage after delete_stream
+	// crash windows (ROADMAP.md §4).
+	go lifecycle.Run(ctx, st, b, log, 10*time.Minute)
+
+	// The Events extension advertisement stays off until its methods are
+	// served — activate with events/list + events/poll in M4 (ROADMAP §6).
+	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
+		Streams: svc,
+		Store:   st,
+		Version: version,
+	})
+
+	apiHandler := api.New(cfg, st, svc, log).Handler()
+	root := http.NewServeMux()
+	root.Handle("/mcp", mcpSrv.Handler())
+	root.Handle("/", apiHandler)
+
 	httpSrv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           api.New(cfg, st, log).Handler(),
+		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 

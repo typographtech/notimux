@@ -1,0 +1,288 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/typograph/notimux/internal/core/logtest"
+	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/store"
+	"github.com/typograph/notimux/internal/streams"
+)
+
+// bearerTransport adds the Authorization header to every request.
+type bearerTransport struct {
+	token string
+	base  http.RoundTripper
+}
+
+func (t *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+t.token)
+	return t.base.RoundTrip(r)
+}
+
+// newTestStack spins the full MCP surface over real HTTP: store, service,
+// SDK server behind auth middleware.
+func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	opts.Store = st
+	opts.Streams = streams.New(streams.Options{
+		Store:    st,
+		Log:      logtest.NewMem(),
+		Registry: ingest.NewRegistry(ingest.GitHubAdapter{}, ingest.StripeAdapter{}, ingest.SWHAdapter{}, ingest.GenericAdapter{}),
+		BaseURL:  "https://hooks.example.com",
+		Logger:   noopLogger(),
+	})
+	if opts.Version == "" {
+		opts.Version = "test"
+	}
+	srv := New(opts)
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	return ts, st
+}
+
+func noopLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
+
+// registerAndConnect registers an account directly in the store and
+// connects an MCP client with its token.
+func registerAndConnect(ctx context.Context, t *testing.T, ts *httptest.Server, st *store.Store, name string) (*mcp.ClientSession, string) {
+	t.Helper()
+	acct, err := st.CreateAccount(ctx, name)
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	_, token, err := st.CreateToken(ctx, acct.ID, "default")
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	return connect(ctx, t, ts, token), token
+}
+
+func connect(ctx context.Context, t *testing.T, ts *httptest.Server, token string) *mcp.ClientSession {
+	t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "notimux-test", Version: "0"}, nil)
+	tp := &mcp.StreamableClientTransport{
+		Endpoint: ts.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: &bearerTransport{
+			token: token,
+			base:  http.DefaultTransport,
+		}},
+	}
+	cs, err := client.Connect(ctx, tp, nil)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+func callTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) map[string]any {
+	t.Helper()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if res.IsError {
+		t.Fatalf("%s returned a tool error: %+v", name, res.Content)
+	}
+	out, ok := res.StructuredContent.(map[string]any)
+	if !ok {
+		t.Fatalf("%s: no structured content: %+v", name, res.Content)
+	}
+	return out
+}
+
+func TestMCPToolsOverHTTP(t *testing.T) {
+	ctx := context.Background()
+	ts, st := newTestStack(t, Options{})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "ci-bot")
+
+	// All seven tools are listed.
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("list tools: %v", err)
+	}
+	want := map[string]bool{
+		"create_stream": false, "list_streams": false, "get_stream": false,
+		"set_stream_secret": false, "rotate_secret": false,
+		"delete_stream": false, "whoami": false,
+	}
+	for _, tool := range tools.Tools {
+		if _, ok := want[tool.Name]; ok {
+			want[tool.Name] = true
+		}
+	}
+	for name, seen := range want {
+		if !seen {
+			t.Fatalf("tool %q missing from tools/list", name)
+		}
+	}
+
+	// whoami reports the account.
+	me := callTool(t, cs, "whoami", nil)
+	if me["name"] != "ci-bot" {
+		t.Fatalf("whoami: %v", me)
+	}
+
+	// create_stream returns URL + secret + policy.
+	created := callTool(t, cs, "create_stream", map[string]any{"name": "my hooks", "source": "github"})
+	streamID, _ := created["stream_id"].(string)
+	if streamID == "" {
+		t.Fatalf("create_stream: %v", created)
+	}
+	if url, _ := created["webhook_url"].(string); !strings.HasPrefix(url, "https://hooks.example.com/hooks/") {
+		t.Fatalf("webhook_url: %v", created["webhook_url"])
+	}
+	secret, _ := created["secret"].(string)
+	if secret == "" {
+		t.Fatalf("create_stream returned no secret: %v", created)
+	}
+
+	// get_stream shows status without the secret.
+	got := callTool(t, cs, "get_stream", map[string]any{"stream_id": streamID})
+	blob, _ := json.Marshal(got)
+	if strings.Contains(string(blob), secret) {
+		t.Fatal("get_stream leaked the secret")
+	}
+
+	// rotate_secret mints a new one.
+	rotated := callTool(t, cs, "rotate_secret", map[string]any{"stream_id": streamID})
+	if s, _ := rotated["secret"].(string); s == "" || s == secret {
+		t.Fatalf("rotate_secret: %v", rotated)
+	}
+
+	// Stripe: create, then set_stream_secret with the provider's key.
+	stripe := callTool(t, cs, "create_stream", map[string]any{"name": "pay", "source": "stripe"})
+	stripeID, _ := stripe["stream_id"].(string)
+	if s, _ := stripe["secret"].(string); s != "" {
+		t.Fatal("stripe create should return no secret")
+	}
+	callTool(t, cs, "set_stream_secret", map[string]any{"stream_id": stripeID, "secret": "whsec_stripe_key"})
+	// github rejects set_stream_secret (adapter contract).
+	if res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "set_stream_secret",
+		Arguments: map[string]any{"stream_id": streamID, "secret": "nope"},
+	}); err != nil || !res.IsError {
+		t.Fatalf("github set_stream_secret should fail: err=%v res=%+v", err, res)
+	}
+
+	// list_streams shows both streams.
+	listed := callTool(t, cs, "list_streams", nil)
+	streamsList, _ := listed["streams"].([]any)
+	if len(streamsList) != 2 {
+		t.Fatalf("list_streams: %v", listed)
+	}
+
+	// Ownership: another account cannot see the first one's streams.
+	other, _ := registerAndConnect(ctx, t, ts, st, "other-bot")
+	if res, err := other.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_stream",
+		Arguments: map[string]any{"stream_id": streamID},
+	}); err != nil || !res.IsError {
+		t.Fatalf("foreign get_stream should fail: err=%v res=%+v", err, res)
+	}
+
+	// delete_stream, then it is gone.
+	callTool(t, cs, "delete_stream", map[string]any{"stream_id": streamID})
+	if res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_stream",
+		Arguments: map[string]any{"stream_id": streamID},
+	}); err != nil || !res.IsError {
+		t.Fatalf("get_stream after delete should fail: err=%v res=%+v", err, res)
+	}
+}
+
+func TestMCPRequiresAuth(t *testing.T) {
+	ctx := context.Background()
+	ts, st := newTestStack(t, Options{})
+	acct, err := st.CreateAccount(ctx, "ghost")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	_, token, err := st.CreateToken(ctx, acct.ID, "default")
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+
+	// No token: the auth middleware rejects the handshake.
+	client := mcp.NewClient(&mcp.Implementation{Name: "no-auth", Version: "0"}, nil)
+	tp := &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp"}
+	if _, err := client.Connect(ctx, tp, nil); err == nil {
+		t.Fatal("connect without a token should fail")
+	}
+
+	// A garbage token fails too.
+	tp = &mcp.StreamableClientTransport{Endpoint: ts.URL + "/mcp", HTTPClient: &http.Client{
+		Transport: &bearerTransport{token: "ntmx_garbage", base: http.DefaultTransport},
+	}}
+	if _, err := client.Connect(ctx, tp, nil); err == nil {
+		t.Fatal("connect with a garbage token should fail")
+	}
+
+	// A valid token connects.
+	connect(ctx, t, ts, token)
+}
+
+func TestEventsAdvertisementOff(t *testing.T) {
+	// M2: the extension is NOT advertised — it activates with
+	// events/list + events/poll in M4 (ROADMAP §6). Tools-only is honest
+	// capability reporting.
+	ctx := context.Background()
+	ts, st := newTestStack(t, Options{})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
+
+	res, err := cs.ListTools(ctx, nil)
+	if err != nil || len(res.Tools) != 7 {
+		t.Fatalf("tools/list: %v, %d tools", err, len(res.Tools))
+	}
+	// The events extension key must not appear in capabilities; check via
+	// a raw discover result if exposed, else settle for tools presence.
+	if init := cs.InitializeResult(); init != nil {
+		blob, _ := json.Marshal(init.Capabilities)
+		if strings.Contains(string(blob), "io.modelcontextprotocol/events") {
+			t.Fatalf("events advertised early: %s", blob)
+		}
+	}
+}
+
+func TestEventsAdvertisementOn(t *testing.T) {
+	// The M4 flip, proven now: with AdvertiseEvents, the Final-form
+	// extension key and the draft-era top-level key both appear.
+	ctx := context.Background()
+	ts, st := newTestStack(t, Options{AdvertiseEvents: true})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
+
+	init := cs.InitializeResult()
+	if init == nil {
+		t.Fatal("no initialize result")
+	}
+	blob, _ := json.Marshal(init.Capabilities)
+	for _, want := range []string{
+		`"io.modelcontextprotocol/events"`,
+		`"events"`,
+	} {
+		if !strings.Contains(string(blob), want) {
+			t.Fatalf("capabilities missing %s: %s", want, blob)
+		}
+	}
+}

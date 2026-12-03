@@ -19,23 +19,26 @@ import (
 
 	"github.com/typograph/notimux/internal/auth"
 	"github.com/typograph/notimux/internal/config"
+	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/store"
+	"github.com/typograph/notimux/internal/streams"
 )
 
 // maxBody limits JSON request bodies on this surface.
 const maxBody = 4 << 10 // 4 KiB
 
-// Server builds the /v1 handlers.
+// Server builds the /v1 route table.
 type Server struct {
-	cfg   config.Config
-	store *store.Store
-	log   *slog.Logger
-	ips   *ipLimiters
+	cfg     config.Config
+	store   *store.Store
+	streams *streams.Service
+	log     *slog.Logger
+	ips     *ipLimiters
 }
 
 // New creates a Server.
-func New(cfg config.Config, st *store.Store, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, store: st, log: log, ips: newIPLimiters()}
+func New(cfg config.Config, st *store.Store, svc *streams.Service, log *slog.Logger) *Server {
+	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: newIPLimiters()}
 }
 
 // Handler builds the route table.
@@ -47,6 +50,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/tokens", s.auth(s.handleCreateToken))
 	mux.HandleFunc("GET /v1/tokens", s.auth(s.handleListTokens))
 	mux.HandleFunc("DELETE /v1/tokens/{id}", s.auth(s.handleRevokeToken))
+	mux.HandleFunc("POST /v1/streams", s.auth(s.handleCreateStream))
+	mux.HandleFunc("GET /v1/streams", s.auth(s.handleListStreams))
+	mux.HandleFunc("GET /v1/streams/{id}", s.auth(s.handleGetStream))
+	mux.HandleFunc("POST /v1/streams/{id}/secret", s.auth(s.handleSetStreamSecret))
+	mux.HandleFunc("POST /v1/streams/{id}/rotate", s.auth(s.handleRotateStream))
+	mux.HandleFunc("DELETE /v1/streams/{id}", s.auth(s.handleDeleteStream))
 	return mux
 }
 
@@ -190,6 +199,134 @@ func (s *Server) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// principal resolves the authenticated account, replying 401 if absent.
+func principal(w http.ResponseWriter, r *http.Request) (core.Account, bool) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid or missing bearer token")
+		return core.Account{}, false
+	}
+	return p.Account, true
+}
+
+type createStreamRequest struct {
+	Name   string `json:"name"`
+	Source string `json:"source"`
+}
+
+// handleCreateStream provisions a stream (the REST face of create_stream).
+func (s *Server) handleCreateStream(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var req createStreamRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	created, err := s.streams.Create(r.Context(), owner, req.Name, req.Source)
+	if err != nil {
+		s.streamError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+// handleListStreams lists the account's streams.
+func (s *Server) handleListStreams(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	items, err := s.streams.List(r.Context(), owner)
+	if err != nil {
+		s.serverError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"streams": items})
+}
+
+// handleGetStream returns one stream's status.
+func (s *Server) handleGetStream(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	status, err := s.streams.Get(r.Context(), owner, r.PathValue("id"))
+	if err != nil {
+		s.streamError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+type setSecretRequest struct {
+	Secret string `json:"secret"`
+}
+
+// handleSetStreamSecret stores a provider-generated secret (stripe-style)
+// or shared token (generic; empty clears it).
+func (s *Server) handleSetStreamSecret(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var req setSecretRequest
+	if err := decodeBody(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.streams.SetSecret(r.Context(), owner, r.PathValue("id"), req.Secret); err != nil {
+		s.streamError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleRotateStream replaces a notimux-generated credential.
+func (s *Server) handleRotateStream(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	result, err := s.streams.Rotate(r.Context(), owner, r.PathValue("id"))
+	if err != nil {
+		s.streamError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"secret": result.Secret})
+}
+
+// handleDeleteStream removes a stream.
+func (s *Server) handleDeleteStream(w http.ResponseWriter, r *http.Request) {
+	owner, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	if err := s.streams.Delete(r.Context(), owner, r.PathValue("id")); err != nil {
+		s.streamError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// streamError maps service errors to responses. Foreign streams are
+// indistinguishable from missing ones: 404.
+func (s *Server) streamError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, streams.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no such stream")
+	case errors.Is(err, streams.ErrBadSource):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, streams.ErrLimit):
+		// REST face of the MCP ResourceExhausted condition (ROADMAP §7).
+		writeError(w, http.StatusTooManyRequests, err.Error())
+	default:
+		s.serverError(w, r, err)
+	}
 }
 
 // decodeBody parses a small JSON request body.

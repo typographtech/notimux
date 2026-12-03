@@ -45,4 +45,10 @@ type Log interface {
 	// deletion behave as for a missing stream. Positions restart at 1 if
 	// the stream is provisioned again.
 	DeleteStream(ctx context.Context, streamID string) error
+
+	// Streams lists the IDs of streams with provisioned storage. The
+	// lifecycle sweeper uses it to find orphans — storage without a
+	// corresponding SQL row, left by a delete_stream crash window
+	// (ROADMAP.md §4).
+	Streams(ctx context.Context) ([]string, error)
 }
