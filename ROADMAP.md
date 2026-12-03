@@ -324,8 +324,8 @@ principal authenticated.
 - Account creation: per-IP registration rate limit (0.2 req/s, burst 3 →
   429), open by default, invite-gated when `NOTIMUX_INVITE_CODE` is set.
   The limiter is process-local — single-node enforcement only; a
-  store-backed limiter lands before multi-replica SaaS (tracked in the
-  repo's issues; the invite code remains the stronger public gate).
+  store-backed limiter lands before multi-replica SaaS (#1; the invite
+  code remains the stronger public gate).
 - Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
   (`-32025`) with `data.limit: "streams"`.
 - Ingest (M3): per-IP and per-stream rate limits; body ≤ 1 MiB
@@ -414,8 +414,8 @@ Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 (caddy/nginx); webhook-out requires `https` callbacks regardless.
 
 **Pre-SaaS checklist:** replace the process-local registration limiter
-with a store-backed one (tracked in the repo's issues) — the one
-stateful exception to the "stateless replicas" claim above.
+with a store-backed one (#1) — the one stateful exception to the
+"stateless replicas" claim above.
 
 ---
 
