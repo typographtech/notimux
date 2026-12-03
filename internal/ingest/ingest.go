@@ -7,12 +7,17 @@ package ingest
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +27,10 @@ import (
 // source cannot have — e.g. SetSecret on a source whose credential
 // notimux generates.
 var ErrUnsupported = errors.New("ingest: unsupported for this source")
+
+// ErrBadDelivery reports a delivery that failed adapter verification.
+// The message is deliberately generic: no response oracle.
+var ErrBadDelivery = errors.New("ingest: delivery rejected")
 
 // RotationGrace is how long a replaced credential stays valid, so
 // deliveries already in flight pass verification (ROADMAP.md §8).
@@ -33,6 +42,15 @@ type ConfigureRequest struct {
 	// BaseURL is notimux's externally reachable base; webhook URLs are
 	// built from it.
 	BaseURL string
+}
+
+// Delivery is one inbound request as the adapter sees it: transport
+// material only. Body is the raw request bytes; adapters verify
+// signatures over exactly these bytes and never re-serialize.
+type Delivery struct {
+	Header http.Header
+	Query  url.Values
+	Body   []byte
 }
 
 // ConfigureResult is what create_stream shows the caller.
@@ -56,8 +74,9 @@ type RotateResult struct {
 }
 
 // Adapter owns sender authentication and the credential lifecycle for a
-// source (ROADMAP.md §8). Adapters never parse Blob content; their
-// credential schemes operate on transport-level material.
+// source (ROADMAP.md §8). Adapters never parse Blob content beyond the
+// one sanctioned EventID extraction; their credential schemes operate on
+// transport-level material.
 type Adapter interface {
 	// Source is the configured source label ("github", "stripe", ...).
 	Source() string
@@ -75,6 +94,20 @@ type Adapter interface {
 	// Status summarizes the stored config for display. It must never
 	// include credential material.
 	Status(cfg json.RawMessage) (map[string]any, error)
+	// Verify authenticates an inbound delivery (ROADMAP.md §8): the
+	// only rejection path. Signature schemes check the current
+	// credential and, within the rotation grace window, the previous
+	// one, comparing in constant time over the raw Body bytes.
+	Verify(ctx context.Context, cfg json.RawMessage, d Delivery) error
+	// EventID extracts the upstream delivery ID (ROADMAP.md §2 rule 4):
+	// transport-level where the source provides one, best-effort for the
+	// one sanctioned body-borne case (stripe), and "" when absent — the
+	// log then mints, asserting no identity.
+	EventID(d Delivery) string
+	// Meta returns the transport headers the adapter records verbatim
+	// (ROADMAP.md §2 rule 2): its own allowlist, credential-derived
+	// values excluded.
+	Meta(d Delivery) map[string]string
 }
 
 // Registry indexes adapters by source label.
@@ -148,4 +181,40 @@ func decodeConfig[T any](cfg json.RawMessage) (T, error) {
 		return out, fmt.Errorf("ingest: decode config: %w", err)
 	}
 	return out, nil
+}
+
+// verifyHexHMAC reports whether wantHex (hex) is the HMAC-SHA256 of body
+// under secret, in constant time.
+func verifyHexHMAC(secret string, body []byte, wantHex string) bool {
+	want, err := hex.DecodeString(wantHex)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hmac.Equal(mac.Sum(nil), want)
+}
+
+// hexHMAC signs body under secret (test helper for known-answer vectors).
+func hexHMAC(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// verifyBase64HMAC reports whether wantB64 (standard base64) is the
+// HMAC-SHA256 of body under secretBytes, in constant time.
+func verifyBase64HMAC(secretBytes []byte, body []byte, wantB64 string) bool {
+	want, err := base64.StdEncoding.DecodeString(wantB64)
+	if err != nil {
+		return false
+	}
+	mac := hmac.New(sha256.New, secretBytes)
+	mac.Write(body)
+	return hmac.Equal(mac.Sum(nil), want)
+}
+
+// equalSecret compares two tokens in constant time.
+func equalSecret(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }

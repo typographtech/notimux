@@ -166,6 +166,16 @@ func serve(args []string) error {
 	// crash windows (ROADMAP.md §4).
 	go lifecycle.Run(ctx, st, b, log, 10*time.Minute)
 
+	// The inbound webhook endpoint (M3): verify → mint → durable append →
+	// fast ack (ROADMAP.md §8).
+	hooks := ingest.NewHandler(ingest.HandlerOptions{
+		Store:        st,
+		Log:          b,
+		Registry:     registry,
+		MaxBodyBytes: cfg.MaxBodyBytes,
+		Logger:       log,
+	})
+
 	// The Events extension advertisement stays off until its methods are
 	// served — activate with events/list + events/poll in M4 (ROADMAP §6).
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
@@ -177,6 +187,7 @@ func serve(args []string) error {
 	apiHandler := api.New(cfg, st, svc, log).Handler()
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpSrv.Handler())
+	root.Handle("/hooks/", hooks)
 	root.Handle("/", apiHandler)
 
 	httpSrv := &http.Server{

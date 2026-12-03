@@ -331,8 +331,9 @@ principal authenticated.
   process-local caveat as above.
 - Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
   (`-32025`) with `data.limit: "streams"`.
-- Ingest (M3): per-IP and per-stream rate limits; body ≤ 1 MiB
-  (`NOTIMUX_MAX_BODY_BYTES`); `Meta` ≤ 16 keys / 1 KiB total.
+- Ingest (M3): per-IP (20 req/s, burst 100) and per-stream (10 req/s,
+  burst 50) rate limits; body ≤ 1 MiB (`NOTIMUX_MAX_BODY_BYTES`);
+  `Meta` ≤ 16 keys / 1 KiB total.
 - Tokens: mint/revoke/list; revocation is effective on the next request;
   rotation = mint new + revoke old; multiple concurrent tokens per
   account are the supported pattern (CI and laptop coexisting).

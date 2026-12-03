@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -71,4 +72,44 @@ func (a GenericAdapter) Status(raw json.RawMessage) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{"token_required": cfg.Token != ""}, nil
+}
+
+// Verify checks the optional shared token: `Authorization: Bearer <t>`
+// or `?token=<t>`, compared in constant time (ROADMAP.md §8). A cleared
+// token accepts any delivery — the stream owner's documented choice.
+func (a GenericAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery) error {
+	cfg, err := decodeConfig[genericConfig](raw)
+	if err != nil {
+		return err
+	}
+	if cfg.Token == "" {
+		return nil
+	}
+	provided := d.Query.Get("token")
+	if provided == "" {
+		if tok, ok := bearerFromHeader(d.Header.Get("Authorization")); ok {
+			provided = tok
+		}
+	}
+	if !equalSecret(provided, cfg.Token) {
+		return ErrBadDelivery
+	}
+	return nil
+}
+
+// EventID is empty: generic senders assert no identity, so the log mints
+// (CSPRNG — never a content hash; ROADMAP.md §2 rule 4).
+func (a GenericAdapter) EventID(Delivery) string { return "" }
+
+// Meta is empty: generic senders carry their own conventions in the body.
+func (a GenericAdapter) Meta(Delivery) map[string]string { return nil }
+
+// bearerFromHeader extracts a bearer token from a header value, without
+// importing auth (ingest owns its own transport parsing).
+func bearerFromHeader(h string) (string, bool) {
+	rest, ok := strings.CutPrefix(h, "Bearer ")
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
 }

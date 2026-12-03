@@ -147,6 +147,23 @@ func (s *Store) DeleteStream(ctx context.Context, owner, id string) error {
 	return nil
 }
 
+// SetStreamMetaPolicy updates a stream's transport-header recording
+// policy (ROADMAP.md §2 rule 2: "none" opts out entirely).
+func (s *Store) SetStreamMetaPolicy(ctx context.Context, streamID, policy string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE streams SET meta_policy = ? WHERE id = ?`, policy, streamID,
+	)
+	if err != nil {
+		return fmt.Errorf("store: set meta policy: %w", err)
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return fmt.Errorf("store: set meta policy: %w", err)
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // ListStreamIDs returns every stream ID — the SQL side of the lifecycle
 // sweeper.
 func (s *Store) ListStreamIDs(ctx context.Context) ([]string, error) {

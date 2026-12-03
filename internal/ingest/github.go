@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -76,4 +77,44 @@ func (a GitHubAdapter) Status(raw json.RawMessage) (map[string]any, error) {
 		st["previous_secret_valid_until"] = cfg.PrevExpires
 	}
 	return st, nil
+}
+
+// Verify checks X-Hub-Signature-256 (HMAC-SHA256 over the raw body,
+// hex-encoded after the "sha256=" prefix). Within the rotation grace
+// window, the previous secret is also accepted.
+func (a GitHubAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery) error {
+	cfg, err := decodeConfig[githubConfig](raw)
+	if err != nil {
+		return err
+	}
+	sig := strings.TrimPrefix(d.Header.Get("X-Hub-Signature-256"), "sha256=")
+	if sig == "" {
+		return fmt.Errorf("%w: missing X-Hub-Signature-256", ErrBadDelivery)
+	}
+	if verifyHexHMAC(cfg.Secret, d.Body, sig) {
+		return nil
+	}
+	if cfg.PrevSecret != "" && time.Now().Before(cfg.PrevExpires) &&
+		verifyHexHMAC(cfg.PrevSecret, d.Body, sig) {
+		return nil
+	}
+	return ErrBadDelivery
+}
+
+// EventID is the transport-level X-GitHub-Delivery GUID (ROADMAP.md §2
+// rule 4: transport first, no body parsing).
+func (a GitHubAdapter) EventID(d Delivery) string {
+	return d.Header.Get("X-GitHub-Delivery")
+}
+
+// Meta records the transport headers consumers filter on — never the
+// signature, which is credential-derived.
+func (a GitHubAdapter) Meta(d Delivery) map[string]string {
+	meta := map[string]string{}
+	for _, h := range []string{"X-Github-Event", "X-Github-Delivery"} {
+		if v := d.Header.Get(h); v != "" {
+			meta[h] = v
+		}
+	}
+	return meta
 }

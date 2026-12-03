@@ -1,0 +1,214 @@
+package ingest
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/typograph/notimux/internal/core/logtest"
+	"github.com/typograph/notimux/internal/store"
+)
+
+// testHandler spins the ingest endpoint over a real store and log.
+func testHandler(t *testing.T, maxBody int64) (*httptest.Server, *store.Store, *logtest.Mem) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	log := logtest.NewMem()
+	h := NewHandler(HandlerOptions{
+		Store:        st,
+		Log:          log,
+		Registry:     NewRegistry(GitHubAdapter{}, StripeAdapter{}, SWHAdapter{}, GenericAdapter{}),
+		MaxBodyBytes: maxBody,
+	})
+	ts := httptest.NewServer(h)
+	t.Cleanup(ts.Close)
+	return ts, st, log
+}
+
+// makeStream provisions a stream directly (the service layer is tested
+// elsewhere; the handler needs only store + config).
+func makeStream(t *testing.T, st *store.Store, source string) (string, json.RawMessage) {
+	t.Helper()
+	ctx := context.Background()
+	acct, err := st.CreateAccount(ctx, "ingest-owner")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	strm, err := st.CreateStream(ctx, acct.ID, "test stream", source)
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	adapter := map[string]Adapter{
+		"github": GitHubAdapter{}, "stripe": StripeAdapter{},
+		"swh": SWHAdapter{}, "generic": GenericAdapter{},
+	}[source]
+	result, err := adapter.Configure(ctx, ConfigureRequest{StreamID: strm.ID, BaseURL: "https://h.example.com"})
+	if err != nil {
+		t.Fatalf("configure: %v", err)
+	}
+	if err := st.SetIngestConfig(ctx, strm.ID, result.IngestConfig); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	return strm.ID, result.IngestConfig
+}
+
+func post(t *testing.T, ts *httptest.Server, path string, header http.Header, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+	for k, vs := range header {
+		for _, v := range vs {
+			r.Header.Add(k, v)
+		}
+	}
+	w := httptest.NewRecorder()
+	ts.Config.Handler.ServeHTTP(w, r)
+	return w
+}
+
+func TestHandlerGitHubEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log := testHandler(t, 1<<20)
+	streamID, cfgRaw := makeStream(t, st, "github")
+
+	var cfg githubConfig
+	_ = json.Unmarshal(cfgRaw, &cfg)
+
+	body := `{"action":"opened","number":42}`
+	sig := "sha256=" + hexHMAC(cfg.Secret, []byte(body))
+	header := http.Header{
+		"X-Hub-Signature-256": {sig},
+		"X-Github-Event":      {"pull_request"},
+		"X-Github-Delivery":   {"guid-abc-123"},
+	}
+
+	// Valid delivery: accepted, sequenced, durably stored.
+	w := post(t, ts, "/hooks/"+streamID, header, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("delivery: status %d, body %s", w.Code, w.Body.String())
+	}
+	var ack map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &ack)
+	if ack["accepted"] != true || ack["seq"] != float64(1) {
+		t.Fatalf("ack: %v", ack)
+	}
+
+	envs, err := log.Read(ctx, streamID, 0, 10)
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("log read: %v, %d envelopes", err, len(envs))
+	}
+	env := envs[0]
+	if env.EventID != "guid-abc-123" {
+		t.Fatalf("EventID = %q (transport-level delivery GUID)", env.EventID)
+	}
+	if string(env.Blob) != body {
+		t.Fatalf("Blob = %q", env.Blob)
+	}
+	if env.Meta["X-Github-Event"] != "pull_request" {
+		t.Fatalf("Meta = %v", env.Meta)
+	}
+
+	// A redelivery of the same event (same GUID): accepted, deduped —
+	// same position, still one envelope.
+	w = post(t, ts, "/hooks/"+streamID, header, body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("redelivery: status %d", w.Code)
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &ack)
+	if ack["seq"] != float64(1) {
+		t.Fatalf("redelivery seq = %v, want 1 (deduped)", ack["seq"])
+	}
+	envs, _ = log.Read(ctx, streamID, 0, 10)
+	if len(envs) != 1 {
+		t.Fatalf("redelivery stored %d envelopes, want 1", len(envs))
+	}
+
+	// Bad signature: 401, nothing stored.
+	bad := http.Header{
+		"X-Hub-Signature-256": {"sha256=" + hexHMAC("wrong-secret", []byte(body))},
+		"X-Github-Event":      {"pull_request"},
+		"X-Github-Delivery":   {"guid-def-456"},
+	}
+	if w := post(t, ts, "/hooks/"+streamID, bad, body); w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad signature: status %d", w.Code)
+	}
+	envs, _ = log.Read(ctx, streamID, 0, 10)
+	if len(envs) != 1 {
+		t.Fatalf("rejected delivery should not be stored: %d", len(envs))
+	}
+}
+
+func TestHandlerUnknownStreamAndMissingConfig(t *testing.T) {
+	ts, st, _ := testHandler(t, 1<<20)
+	_ = st
+
+	if w := post(t, ts, "/hooks/strm_nope", nil, "{}"); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown stream: status %d", w.Code)
+	}
+
+	// A stream without an ingest config (crash between create and
+	// configure) cannot authenticate: 401, not 500.
+	ctx := context.Background()
+	acct, _ := st.CreateAccount(ctx, "x")
+	strm, _ := st.CreateStream(ctx, acct.ID, "bare", "github")
+	if w := post(t, ts, "/hooks/"+strm.ID, nil, "{}"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("unconfigured stream: status %d", w.Code)
+	}
+}
+
+func TestHandlerBodyCap(t *testing.T) {
+	ts, st, _ := testHandler(t, 64) // tiny cap for the test
+	streamID, _ := makeStream(t, st, "generic")
+
+	if w := post(t, ts, "/hooks/"+streamID, nil, strings.Repeat("x", 65)); w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize body: status %d", w.Code)
+	}
+}
+
+func TestHandlerMetaPolicyNone(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log := testHandler(t, 1<<20)
+	streamID, cfgRaw := makeStream(t, st, "github")
+	_ = cfgRaw
+
+	// The stream opts out of header recording entirely (ROADMAP §2
+	// rule 2).
+	if err := st.SetStreamMetaPolicy(ctx, streamID, "none"); err != nil {
+		t.Fatalf("set policy: %v", err)
+	}
+
+	body := `{"hi":true}`
+	header := http.Header{
+		"X-Hub-Signature-256": {"sha256=" + hexHMAC(githubSecret(t, st, streamID), []byte(body))},
+		"X-Github-Event":      {"push"},
+		"X-Github-Delivery":   {"guid-789"},
+	}
+	if w := post(t, ts, "/hooks/"+streamID, header, body); w.Code != http.StatusOK {
+		t.Fatalf("delivery: status %d", w.Code)
+	}
+	envs, _ := log.Read(ctx, streamID, 0, 10)
+	if len(envs) != 1 || envs[0].Meta != nil {
+		t.Fatalf("meta_policy=none should record no headers: %+v", envs)
+	}
+}
+
+func githubSecret(t *testing.T, st *store.Store, streamID string) string {
+	t.Helper()
+	cfgRaw, err := st.GetIngestConfig(context.Background(), streamID)
+	if err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	var cfg githubConfig
+	_ = json.Unmarshal(cfgRaw, &cfg)
+	return cfg.Secret
+}

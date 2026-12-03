@@ -2,8 +2,11 @@ package ingest
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -76,4 +79,84 @@ func (a SWHAdapter) Status(raw json.RawMessage) (map[string]any, error) {
 		st["previous_secret_valid_until"] = cfg.PrevExpires
 	}
 	return st, nil
+}
+
+// swhTolerance bounds how old the webhook-timestamp may be (Standard
+// Webhooks' freshness guidance).
+const swhTolerance = 5 * time.Minute
+
+// Verify checks the Standard Webhooks triple: webhook-id,
+// webhook-timestamp (within tolerance), and webhook-signature — one or
+// more space-delimited "v1,<base64>" HMAC-SHA256 signatures over
+// "<id>.<timestamp>.<body>" under the base64-decoded whsec_ secret.
+// Multiple signatures are accepted (rotation), and within the notimux
+// grace window the previous secret too.
+func (a SWHAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery) error {
+	cfg, err := decodeConfig[swhConfig](raw)
+	if err != nil {
+		return err
+	}
+	id := d.Header.Get("webhook-id")
+	tsHeader := d.Header.Get("webhook-timestamp")
+	sigHeader := d.Header.Get("webhook-signature")
+	if id == "" || tsHeader == "" || sigHeader == "" {
+		return fmt.Errorf("%w: missing Standard Webhooks headers", ErrBadDelivery)
+	}
+
+	ts, err := strconv.ParseInt(tsHeader, 10, 64)
+	if err != nil {
+		return ErrBadDelivery
+	}
+	age := time.Since(time.Unix(ts, 0))
+	if age > swhTolerance || age < -swhTolerance {
+		return fmt.Errorf("%w: timestamp outside tolerance", ErrBadDelivery)
+	}
+
+	secretBytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(cfg.Secret, "whsec_"))
+	if err != nil {
+		return ErrBadDelivery
+	}
+	signed := id + "." + tsHeader + "." + string(d.Body)
+
+	for _, field := range strings.Fields(sigHeader) {
+		prefix, sig, ok := strings.Cut(field, ",")
+		if !ok || prefix != "v1" {
+			continue
+		}
+		if verifyBase64HMAC(secretBytes, []byte(signed), sig) {
+			return nil
+		}
+	}
+	if cfg.PrevSecret != "" && time.Now().Before(cfg.PrevExpires) {
+		prevBytes, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(cfg.PrevSecret, "whsec_"))
+		if err == nil {
+			for _, field := range strings.Fields(sigHeader) {
+				prefix, sig, ok := strings.Cut(field, ",")
+				if !ok || prefix != "v1" {
+					continue
+				}
+				if verifyBase64HMAC(prevBytes, []byte(signed), sig) {
+					return nil
+				}
+			}
+		}
+	}
+	return ErrBadDelivery
+}
+
+// EventID is the transport-level webhook-id (ROADMAP.md §2 rule 4).
+func (a SWHAdapter) EventID(d Delivery) string {
+	return d.Header.Get("webhook-id")
+}
+
+// Meta records the transport identity headers consumers filter on —
+// never the signature, which is credential-derived.
+func (a SWHAdapter) Meta(d Delivery) map[string]string {
+	meta := map[string]string{}
+	for _, h := range []string{"webhook-id", "webhook-timestamp"} {
+		if v := d.Header.Get(h); v != "" {
+			meta[h] = v
+		}
+	}
+	return meta
 }
