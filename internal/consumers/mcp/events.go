@@ -241,6 +241,12 @@ func (s *Server) poll(ctx context.Context, params *PollEventsParams) (*PollEvent
 			// maxAgeMs is ignored when the cursor is null: null already
 			// means "now" (spec, Cursor Lifecycle).
 			floor = time.Now().Add(-time.Duration(*params.MaxAgeMs) * time.Millisecond)
+		} else {
+			// Agent authors sometimes expect age filtering on the initial
+			// poll; debug-level because it is spec-correct behavior, not
+			// an error (M4 review).
+			s.opts.Logger.Debug("maxAgeMs ignored: null cursor starts from now",
+				"stream", args.Stream, "max_age_ms", *params.MaxAgeMs)
 		}
 	}
 

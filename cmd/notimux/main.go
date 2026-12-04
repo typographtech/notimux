@@ -184,6 +184,7 @@ func serve(args []string) error {
 		Store:           st,
 		Log:             b,
 		Version:         version,
+		Logger:          log,
 		AdvertiseEvents: true,
 	})
 

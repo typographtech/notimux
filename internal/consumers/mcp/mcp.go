@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -36,6 +37,9 @@ type Options struct {
 	Log core.Log
 	// Version is the server version advertised in discover.
 	Version string
+	// Logger is for integration-debugging diagnostics; defaults to
+	// slog.Default().
+	Logger *slog.Logger
 	// AdvertiseEvents turns on the Events extension capability — Final
 	// form plus the draft-era top-level `events` key via
 	// ServerCapabilities.Experimental (ROADMAP.md §6). The events/*
@@ -64,6 +68,9 @@ func New(opts Options) *Server {
 		Capabilities: caps,
 		Instructions: "notimux receives webhook notifications from upstream providers (GitHub, Stripe, Standard Webhooks, generic) and delivers them as events. Create a stream, configure the provider with the returned webhook URL and secret, then subscribe to its events.",
 	})
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
 	s := &Server{opts: opts, sdk: sdk}
 	s.registerTools()
 	s.registerEvents()

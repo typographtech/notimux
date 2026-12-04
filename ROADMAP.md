@@ -468,6 +468,13 @@ ROADMAP.md               this document
 
 **Ongoing from M5:** weekly fork-rebase CI job.
 
+**Agent-guide call-outs (M7 docs, from reviews):** a null cursor starts
+from now, and `maxAgeMs` is ignored on that first poll; `maxAgeMs`
+trades completeness for recency — events older than the floor are
+skipped, and `truncated: true` is the receipt, not an error; `maxEvents`
+defaults to 100 and clamps at 256; the `Mcp-Name` routing-header matrix
+runs with the draft-compat checks.
+
 ---
 
 ## 12. Testing strategy
