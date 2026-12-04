@@ -150,9 +150,9 @@ func TestEventsListCatalog(t *testing.T) {
 	names := map[string]bool{}
 	for _, et := range res.Events {
 		names[et.Name] = true
-		// Only poll is served so far; push (M5) and webhook (M6) join
+		// Only poll and push are served so far; webhook-out (M6) joins
 		// the delivery array later.
-		if len(et.Delivery) != 1 || et.Delivery[0] != "poll" {
+		if len(et.Delivery) != 2 || et.Delivery[0] != "poll" || et.Delivery[1] != "push" {
 			t.Fatalf("%s delivery = %v", et.Name, et.Delivery)
 		}
 		var schema struct {

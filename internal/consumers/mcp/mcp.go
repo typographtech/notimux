@@ -74,19 +74,21 @@ func New(opts Options) *Server {
 	s := &Server{opts: opts, sdk: sdk}
 	s.registerTools()
 	s.registerEvents()
+	s.registerEventsStream()
 	return s
 }
 
 // Handler serves the MCP Streamable HTTP endpoint behind bearer-token
-// authentication: the middleware resolves the principal and carries it
-// in the request context, and the SDK derives its session contexts from
-// the HTTP request (connectStreamable(req.Context(), ...)), so tool
-// handlers receive the principal directly. The Extra.Header fallback in
-// principal covers paths the middleware cannot see — both paths fail
-// closed. Unauthenticated requests are rejected at the handshake; see
+// authentication. The transport runs stateless — required for real
+// 2026-07-28 sessions on this SDK (stateful caps negotiation at
+// 2025-11-25), and a natural fit: notimux keeps no session state, so
+// every request is authenticated from its headers and answered from the
+// shared store and log. The SDK derives session contexts from the HTTP
+// request (connectStreamable(req.Context(), ...)), so tool handlers
+// receive the principal directly. Both auth paths fail closed; see
 // TestMCPRequiresAuth and TestPrincipalPaths.
 func (s *Server) Handler() http.Handler {
-	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, nil)
+	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, &mcp.StreamableHTTPOptions{Stateless: true})
 	return auth.Middleware(s.opts.Store)(h)
 }
 

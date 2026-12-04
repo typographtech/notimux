@@ -84,9 +84,12 @@ type ListEventsParams struct {
 	Cursor string `json:"cursor,omitempty"`
 }
 
-// ListEventsResult — resultType "complete" rides on ResultBase.
+// ListEventsResult — resultType "complete" rides explicitly: the SDK's
+// automatic annotation covers only its own result types, and the spec
+// requires it on every events result.
 type ListEventsResult struct {
 	mcp.ResultBase
+	ResultType string          `json:"resultType"`
 	Events     []EventTypeInfo `json:"events"`
 	NextCursor string          `json:"nextCursor,omitempty"`
 }
@@ -120,9 +123,11 @@ type EventOccurrence struct {
 	Data      map[string]any `json:"data"`
 }
 
-// PollEventsResult per the spec.
+// PollEventsResult per the spec; resultType "complete" explicit (see
+// ListEventsResult).
 type PollEventsResult struct {
 	mcp.ResultBase
+	ResultType string            `json:"resultType"`
 	Events     []EventOccurrence `json:"events"`
 	Cursor     string            `json:"cursor"`
 	Truncated  bool              `json:"truncated"`
@@ -139,7 +144,7 @@ func (s *Server) registerEvents() {
 			// One page, no auth requirement of its own: the endpoint's
 			// middleware already authenticated the session; subscribing
 			// re-checks ownership on every poll.
-			return &ListEventsResult{Events: catalogInfo()}, nil
+			return &ListEventsResult{ResultType: "complete", Events: catalogInfo()}, nil
 		})
 
 	mcp.AddReceivingCustomMethod(s.sdk, eventsMethodPoll,
@@ -154,7 +159,7 @@ func catalogInfo() []EventTypeInfo {
 		types = append(types, EventTypeInfo{
 			Name:        et.Name,
 			Description: et.Description,
-			Delivery:    []string{"poll"}, // push (M5) and webhook (M6) join later
+			Delivery:    []string{"poll", "push"}, // webhook-out joins in M6
 			InputSchema: mustJSON(map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -305,6 +310,7 @@ func (s *Server) poll(ctx context.Context, params *PollEventsParams) (*PollEvent
 	cursor := encodePollCursor(args.Stream, lastSeq)
 
 	return &PollEventsResult{
+		ResultType: "complete",
 		Events:     occurrences,
 		Cursor:     cursor,
 		Truncated:  truncated,
@@ -317,6 +323,16 @@ func (s *Server) poll(ctx context.Context, params *PollEventsParams) (*PollEvent
 // body stays raw goods: parsed JSON when it parses, base64 otherwise —
 // identical for opaque or encrypted-forwarder streams.
 func occurrence(name string, env core.Envelope) EventOccurrence {
+	return EventOccurrence{
+		EventID:   env.EventID,
+		Name:      name,
+		Timestamp: env.ReceivedAt,
+		Data:      occurrenceData(env),
+	}
+}
+
+// occurrenceData builds the occurrence's data map: {meta, body}.
+func occurrenceData(env core.Envelope) map[string]any {
 	data := map[string]any{}
 	if len(env.Meta) > 0 {
 		data["meta"] = env.Meta
@@ -329,12 +345,7 @@ func occurrence(name string, env core.Envelope) EventOccurrence {
 			data["body"] = base64.StdEncoding.EncodeToString(env.Blob)
 		}
 	}
-	return EventOccurrence{
-		EventID:   env.EventID,
-		Name:      name,
-		Timestamp: env.ReceivedAt,
-		Data:      data,
-	}
+	return data
 }
 
 // pollCursor is the opaque client-held position: bound to its stream so

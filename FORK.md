@@ -2,10 +2,10 @@
 
 ## Status
 
-**Not yet created.** Planned for milestone M5. This charter is written first
-so the fork's scope, lifecycle, and removal criteria are agreed before any
-code exists. If you are reading this and the fork does exist, the sections
-below are the contract it must keep satisfying.
+**Live since M5** — `typographtech/go-sdk`, branch `notimux/v1.9.0-notify`
+(one commit over the pinned v1.9.0 tag), tagged `v1.9.0-notimux.0`, wired
+into notimux via the `replace` directive. The sections below are the
+contract the fork must keep satisfying; drift is measured against them.
 
 ## Why (and why so small)
 
@@ -30,26 +30,31 @@ wire bytes are determined by the spec, not by this fork.
 ## Scope — the whole fork
 
 One squashed commit on top of a **pinned upstream release tag** (not
-`main`, to minimize rebase churn):
+`main`, to minimize rebase churn) — implemented as `mcp/notifycustom.go`
+plus a one-line change to `ServerSession.sendingMethodInfos`:
 
 1. Notification method-infos for the five `notifications/events/*` methods
-   (mirroring how `notifications/message` is registered).
-2. One exported helper — e.g.
-   `func (ss *ServerSession) Notify(ctx context.Context, method string, params Params) error`
-   — dispatched through the existing sending-handler chain. No transport
-   changes: the handler's ctx already carries the in-flight request binding.
-3. Tests: an `events/stream`-shaped custom method emitting notifications
-   mid-request, asserted over the in-memory and Streamable HTTP transports.
+   (server-sending map extended; client-side handlers are drops, so an SDK
+   client without its own receive support silently ignores them).
+2. Two exported helpers, dispatched through the existing sending-handler
+   chain, no transport changes:
+   - `func (ss *ServerSession) Notify(ctx context.Context, method string, params Params) error`
+     — with a handler's ctx, the notification lands on that request's
+     response stream, exactly as the request's final response does.
+   - `func RequestID(ctx context.Context) (jsonrpc.ID, bool)` — the
+     in-flight request's JSON-RPC id, for `_meta.subscriptionId` stamping.
+3. Tests: a Streamable HTTP wire test (the transport push actually rides)
+   asserting mid-request notification frames and the final result frame,
+   plus a `RequestID` unit test.
 
 Nothing else. No Events engine code in the fork — the engine is ours, and
-deliberately disposable (see ROADMAP §5). `_meta.subscriptionId` stamping
-needs no patch at all: `AddReceivingCustomRequestHandler` exposes the
-request's JSON-RPC id.
+deliberately disposable (see ROADMAP §5).
 
 ## Mechanics
 
-- Fork: `typograph/go-sdk`, branch from a release tag, single commit.
-- `go.mod`: `replace github.com/modelcontextprotocol/go-sdk => github.com/typograph/go-sdk <pinned commit>`.
+- Fork: `typographtech/go-sdk`, branch `notimux/v1.9.0-notify` off the
+  v1.9.0 release commit, single squashed commit.
+- `go.mod`: `replace github.com/modelcontextprotocol/go-sdk => github.com/typographtech/go-sdk v1.9.0-notimux.0`.
 - A weekly CI job rebases the commit onto new upstream release tags and runs
   notimux's tests, so drift is a notification, not an incident.
 - License: Apache-2.0 upstream — preserve headers, note the delta here.
