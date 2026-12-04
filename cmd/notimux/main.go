@@ -176,12 +176,15 @@ func serve(args []string) error {
 		Logger:       log,
 	})
 
-	// The Events extension advertisement stays off until its methods are
-	// served — activate with events/list + events/poll in M4 (ROADMAP §6).
+	// The Events extension is now live: poll answered since M4, so the
+	// advertisement (Final-form key + draft-era top-level shim, ROADMAP
+	// §6) is on. Push lands in M5, webhook-out in M6.
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
-		Streams: svc,
-		Store:   st,
-		Version: version,
+		Streams:         svc,
+		Store:           st,
+		Log:             b,
+		Version:         version,
+		AdvertiseEvents: true,
 	})
 
 	apiHandler := api.New(cfg, st, svc, log).Handler()

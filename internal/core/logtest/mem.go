@@ -141,6 +141,21 @@ func (m *Mem) DeleteStream(_ context.Context, streamID string) error {
 	return nil
 }
 
+// DropBefore simulates retention eviction for tests: envelopes with
+// Seq < seq are removed, as the real log's ceiling eviction does.
+func (m *Mem) DropBefore(streamID string, seq int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	envs := m.streams[streamID]
+	kept := make([]core.Envelope, 0, len(envs))
+	for _, e := range envs {
+		if e.Seq >= seq {
+			kept = append(kept, e)
+		}
+	}
+	m.streams[streamID] = kept
+}
+
 func (m *Mem) Streams(context.Context) ([]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

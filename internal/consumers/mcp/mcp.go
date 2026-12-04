@@ -32,14 +32,15 @@ type Options struct {
 	Streams *streams.Service
 	// Store resolves bearer tokens to principals.
 	Store *store.Store
+	// Log is the event log (core.Log) behind the Events methods.
+	Log core.Log
 	// Version is the server version advertised in discover.
 	Version string
 	// AdvertiseEvents turns on the Events extension capability — Final
 	// form plus the draft-era top-level `events` key via
-	// ServerCapabilities.Experimental (ROADMAP.md §6). It stays off until
-	// the extension's methods are served: advertising modes that answer
-	// -32601 breaks exactly the clients we are courting. Activate with
-	// events/list + events/poll in M4.
+	// ServerCapabilities.Experimental (ROADMAP.md §6). The events/*
+	// methods are served regardless; the flag controls discovery, and
+	// stays off until at least one delivery mode answers (poll, M4).
 	AdvertiseEvents bool
 }
 
@@ -65,6 +66,7 @@ func New(opts Options) *Server {
 	})
 	s := &Server{opts: opts, sdk: sdk}
 	s.registerTools()
+	s.registerEvents()
 	return s
 }
 
@@ -85,12 +87,12 @@ func (s *Server) Handler() http.Handler {
 // carries the principal in the request context; the SDK also surfaces the
 // HTTP headers on the request's Extra, which covers session continuations
 // the middleware has not seen.
-func (s *Server) principal(ctx context.Context, req *mcp.CallToolRequest) (core.Account, error) {
+func (s *Server) principal(ctx context.Context, extra *mcp.RequestExtra) (core.Account, error) {
 	if p, ok := auth.PrincipalFrom(ctx); ok {
 		return p.Account, nil
 	}
-	if req.Extra != nil {
-		if tok, ok := auth.BearerFromHeader(req.Extra.Header.Get("Authorization")); ok {
+	if extra != nil {
+		if tok, ok := auth.BearerFromHeader(extra.Header.Get("Authorization")); ok {
 			p, err := s.opts.Store.AccountByTokenHash(ctx, auth.HashToken(tok))
 			if err != nil {
 				return core.Account{}, err
@@ -100,6 +102,9 @@ func (s *Server) principal(ctx context.Context, req *mcp.CallToolRequest) (core.
 	}
 	return core.Account{}, auth.ErrUnauthorized
 }
+
+// log returns the event log behind the Events methods.
+func (s *Server) log() core.Log { return s.opts.Log }
 
 func (s *Server) registerTools() {
 	s.addCreateStream()
@@ -131,7 +136,7 @@ func (s *Server) addCreateStream() {
 		Name:        "create_stream",
 		Description: "Create a notification stream that receives webhooks from an upstream provider (github, stripe, swh, or generic). Returns the webhook URL, a secret, and setup instructions to configure the provider.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in createStreamIn) (*mcp.CallToolResult, createStreamOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, createStreamOut{}, err
 		}
@@ -160,7 +165,7 @@ func (s *Server) addListStreams() {
 		Name:        "list_streams",
 		Description: "List your notification streams with their setup status. Never returns secret material.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, listStreamsOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, listStreamsOut{}, err
 		}
@@ -185,7 +190,7 @@ func (s *Server) addGetStream() {
 		Name:        "get_stream",
 		Description: "Get one stream's details and setup status, including the position of its newest event. Never returns secret material.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in streamIDIn) (*mcp.CallToolResult, getStreamOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, getStreamOut{}, err
 		}
@@ -211,7 +216,7 @@ func (s *Server) addSetStreamSecret() {
 		Name:        "set_stream_secret",
 		Description: "Store a secret the provider generated (stripe signing secret), or set the shared token of a generic stream. An empty secret clears a generic stream's token.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in setStreamSecretIn) (*mcp.CallToolResult, setStreamSecretOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, setStreamSecretOut{}, err
 		}
@@ -231,7 +236,7 @@ func (s *Server) addRotateSecret() {
 		Name:        "rotate_secret",
 		Description: "Rotate a stream's notimux-generated secret (github, swh, generic). The previous secret stays valid for a 24h grace window so in-flight deliveries pass.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in streamIDIn) (*mcp.CallToolResult, rotateSecretOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, rotateSecretOut{}, err
 		}
@@ -252,7 +257,7 @@ func (s *Server) addDeleteStream() {
 		Name:        "delete_stream",
 		Description: "Delete one of your streams. Its webhook URL stops accepting deliveries and its event storage is removed.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in streamIDIn) (*mcp.CallToolResult, deleteStreamOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, deleteStreamOut{}, err
 		}
@@ -274,7 +279,7 @@ func (s *Server) addWhoami() {
 		Name:        "whoami",
 		Description: "Report the authenticated account.",
 	}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, whoamiOut, error) {
-		owner, err := s.principal(ctx, req)
+		owner, err := s.principal(ctx, req.Extra)
 		if err != nil {
 			return nil, whoamiOut{}, err
 		}

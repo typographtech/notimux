@@ -33,8 +33,9 @@ func (t *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 // newTestStack spins the full MCP surface over real HTTP: store, service,
-// SDK server behind auth middleware.
-func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store) {
+// SDK server behind auth middleware. The returned log is the stack's
+// event log, for seeding envelopes in events tests.
+func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store, *logtest.Mem) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
@@ -46,10 +47,12 @@ func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store) {
 		t.Fatalf("migrate: %v", err)
 	}
 
+	log := logtest.NewMem()
 	opts.Store = st
+	opts.Log = log
 	opts.Streams = streams.New(streams.Options{
 		Store:    st,
-		Log:      logtest.NewMem(),
+		Log:      log,
 		Registry: ingest.NewRegistry(ingest.GitHubAdapter{}, ingest.StripeAdapter{}, ingest.SWHAdapter{}, ingest.GenericAdapter{}),
 		BaseURL:  "https://hooks.example.com",
 		Logger:   noopLogger(),
@@ -61,7 +64,7 @@ func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store) {
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, st
+	return ts, st, log
 }
 
 func noopLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
@@ -117,7 +120,7 @@ func callTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]
 
 func TestMCPToolsOverHTTP(t *testing.T) {
 	ctx := context.Background()
-	ts, st := newTestStack(t, Options{})
+	ts, st, _ := newTestStack(t, Options{})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "ci-bot")
 
 	// All seven tools are listed.
@@ -221,7 +224,7 @@ func TestPrincipalPaths(t *testing.T) {
 	// M2: make it impossible to call tools without a validated principal
 	// — provably, not by assertion.)
 	ctx := context.Background()
-	_, st := newTestStack(t, Options{})
+	_, st, _ := newTestStack(t, Options{})
 	acct, err := st.CreateAccount(ctx, "principal-probe")
 	if err != nil {
 		t.Fatalf("account: %v", err)
@@ -234,34 +237,34 @@ func TestPrincipalPaths(t *testing.T) {
 
 	// Path 1: middleware-injected context principal — used directly.
 	injected := auth.WithPrincipal(ctx, core.Principal{Account: acct})
-	got, err := s.principal(injected, &mcp.CallToolRequest{})
+	got, err := s.principal(injected, nil)
 	if err != nil || got.ID != acct.ID {
 		t.Fatalf("ctx path: %v, %v", got, err)
 	}
 
 	// Path 2: header fallback — resolves a valid token from Extra.Header.
-	req := &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: http.Header{}}}
-	req.Extra.Header.Set("Authorization", "Bearer "+token)
-	got, err = s.principal(ctx, req)
+	extra := &mcp.RequestExtra{Header: http.Header{}}
+	extra.Header.Set("Authorization", "Bearer "+token)
+	got, err = s.principal(ctx, extra)
 	if err != nil || got.ID != acct.ID {
 		t.Fatalf("header path: %v, %v", got, err)
 	}
 
 	// Path 3: garbage header — fail closed.
-	req.Extra.Header.Set("Authorization", "Bearer ntmx_garbage")
-	if _, err := s.principal(ctx, req); !errors.Is(err, auth.ErrUnauthorized) {
+	extra.Header.Set("Authorization", "Bearer ntmx_garbage")
+	if _, err := s.principal(ctx, extra); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("garbage header: want ErrUnauthorized, got %v", err)
 	}
 
 	// Path 4: neither context nor header — fail closed.
-	if _, err := s.principal(ctx, &mcp.CallToolRequest{}); !errors.Is(err, auth.ErrUnauthorized) {
+	if _, err := s.principal(ctx, nil); !errors.Is(err, auth.ErrUnauthorized) {
 		t.Fatalf("no credentials: want ErrUnauthorized, got %v", err)
 	}
 }
 
 func TestMCPRequiresAuth(t *testing.T) {
 	ctx := context.Background()
-	ts, st := newTestStack(t, Options{})
+	ts, st, _ := newTestStack(t, Options{})
 	acct, err := st.CreateAccount(ctx, "ghost")
 	if err != nil {
 		t.Fatalf("account: %v", err)
@@ -295,7 +298,7 @@ func TestEventsAdvertisementOff(t *testing.T) {
 	// events/list + events/poll in M4 (ROADMAP §6). Tools-only is honest
 	// capability reporting.
 	ctx := context.Background()
-	ts, st := newTestStack(t, Options{})
+	ts, st, _ := newTestStack(t, Options{})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
 
 	res, err := cs.ListTools(ctx, nil)
@@ -316,7 +319,7 @@ func TestEventsAdvertisementOn(t *testing.T) {
 	// The M4 flip, proven now: with AdvertiseEvents, the Final-form
 	// extension key and the draft-era top-level key both appear.
 	ctx := context.Background()
-	ts, st := newTestStack(t, Options{AdvertiseEvents: true})
+	ts, st, _ := newTestStack(t, Options{AdvertiseEvents: true})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
 
 	init := cs.InitializeResult()
