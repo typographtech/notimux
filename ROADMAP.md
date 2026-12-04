@@ -215,15 +215,15 @@ request's SSE stream. The SDK's internal routing machinery exists but is not
 exported. See [FORK.md](FORK.md) for the full charter: one squashed commit on
 a pinned release tag (notification method-infos + one exported `Notify`
 helper + tests), `go.mod replace` pinned, weekly rebase CI, and a two-stage
-exit that ends with deleting the `replace` directive. **Upstreaming per their
-CONTRIBUTING**: no PR now; after M5, file a field-report *proposal issue*
-anchored to existing open issue
-[go-sdk#745](https://github.com/modelcontextprotocol/go-sdk/issues/745)
-("Expose generic `SendNotification` on `ServerSession`"); a PR only if a
-maintainer assigns it. The Go SDK will very likely ship native events support
-eventually — the skills precedent (TS reference lands first, Go follows with
-an opt-in `extensions/` package) — so the engine is built thin,
-conformance-gated, and disposable.
+exit that ends with deleting the `replace` directive. **No upstream
+proposal from us**: the maintainers have already converged on a design for
+the primitive ([go-sdk#745](https://github.com/modelcontextprotocol/go-sdk/issues/745);
+PRs #844 and #898 in flight as of December 2026) — filing into a settled
+discussion would be noise. We passively track and swap when it lands. The Go
+SDK will very likely ship native events support eventually — the skills
+precedent (TS reference lands first, Go follows with an opt-in
+`extensions/` package) — so the engine is built thin, conformance-gated, and
+disposable.
 
 **mcpkit is a reference, not a dependency.**
 [mcpkit](https://github.com/panyam/mcpkit) is a complete Go events
@@ -462,7 +462,7 @@ ROADMAP.md               this document
 | **M2** | MCP surface: go-sdk endpoint (rev `2026-07-28`), auth middleware, stream tools (`create/list/get/set_secret/rotate/delete/whoami`) as thin surfaces over the streams service + ingest-adapter `Configure`/`Rotate` hooks (logging each stream's effective retention/dedup policy at creation), per-account stream caps (default 20 → `ResourceExhausted`), orphan-stream sweeper, `/v1/streams` REST parity. **Extension advertisement machinery included but held off until its methods are served** — advertising modes that answer `-32601` breaks exactly the clients we are courting; the Final-form key (`AddExtension`) and the draft-era top-level `events` key (`ServerCapabilities.Experimental`) activate together in M4 |
 | **M3** | Ingest: `/hooks/{stream_id}`, the four webhook adapters with their `Verify` hooks and `ingest_configs` storage, envelope mint (EventID per §2 rule 4), size caps, fast-ack, JetStream publish |
 | **M4** | Poll: activate the Events advertisement (Final-form + draft-era keys, M2 machinery), `events/list` + `events/poll` end-to-end — cursors, `hasMore`/`nextPollMs`, `maxAgeMs`, `truncated`, delivery-time authz; spec-literal error-code and cursor-edge table tests; e2e via SDK client custom methods |
-| **M5** | Push: the fork (single-commit patch per FORK.md), `events/stream` loop — `active`/`event`/`heartbeat`/`terminated`, cancellation, reconnect-from-cursor; e2e including a real OpenCode manual test. **After M5:** file the upstream field-report proposal anchored to go-sdk#745 |
+| **M5** | Push: the fork (single-commit patch per FORK.md), `events/stream` loop — `active`/`event`/`heartbeat`/`terminated`, cancellation, reconnect-from-cursor; e2e including a real OpenCode manual test |
 | **M6** | Webhook-out: `events/subscribe`/`unsubscribe` (finite TTL grants, idempotent upsert on `(principal, url, name, arguments)`), verification handshake, SSRF guard, Standard Webhooks signing, retry/backoff via JetStream durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes; duplicate/out-of-order delivery chaos tests |
 | **M7** | Conformance + seam proof: official events conformance scenarios when released (mcpkit's interim scenarios otherwise), draft-compat matrix, **a minimal RSS consumer passing the modularity gate** — imports limited to `internal/core` and its own package; diff touches nothing outside `internal/consumers/rss/` except one registration line; `core/` and `ingest/` tests pass unchanged — Docker/deploy, docs polish, release v0.1.0 |
 

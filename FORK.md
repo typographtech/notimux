@@ -54,18 +54,19 @@ request's JSON-RPC id.
   notimux's tests, so drift is a notification, not an incident.
 - License: Apache-2.0 upstream — preserve headers, note the delta here.
 
-## Upstream tracking and etiquette
+## Upstream tracking — passively
 
 - Tracked by [go-sdk#745](https://github.com/modelcontextprotocol/go-sdk/issues/745)
   ("Expose generic `SendNotification` on `ServerSession` for custom protocol
   extensions") — open since January 2026.
-- Per the go-sdk's CONTRIBUTING: **no PR until a maintainer assigns the
-  issue.** After M5 we file a field-report *proposal issue* for the generic
-  primitive (scoped as "server handlers cannot emit custom notifications on
-  the in-flight request's response stream", with MCP Events as the
-  motivating use case — not "support Events", which is the maintainers' call
-  to shape, likely as a future `extensions/events` package). The proposal is
-  human-authored; PR only on assignment.
+- **No proposal from us.** As of December 2026 the maintainers have already
+  converged on a design (per-session, routed through the middleware chain,
+  typed receive registration) with two PRs in flight (#844, send-side
+  `SendNotification`; #898, `ServerSession.Notify`). Filing into a settled
+  discussion would be noise — possibly friction, given the go-sdk's
+  issue-first process and that both PRs already exist. The fork is a private
+  interim measure; its exit is upstream-driven, not advocacy-driven. Nobody
+  should later "helpfully" file a proposal on notimux's behalf.
 
 ## Exit criteria — both stages delete the `replace` directive
 
@@ -77,5 +78,7 @@ request's JSON-RPC id.
    precedent: TS reference lands first, Go follows) → adopt it, delete our
    engine, delete this fork.
 
-The expected fork lifetime is therefore months-to-quarters, not forever, and
-the engine is built thin and conformance-gated so that deleting it is cheap.
+The upstream primitive is already in motion — maintainers agreed on a
+design and PRs #844/#898 are in flight — so the expected fork lifetime is
+plausibly measured in releases rather than quarters. The engine is built
+thin and conformance-gated so that deleting it is cheap.
