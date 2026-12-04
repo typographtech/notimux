@@ -39,7 +39,7 @@ func (a GenericAdapter) Configure(_ context.Context, req ConfigureRequest) (Conf
 		IngestConfig: cfg,
 		WebhookURL:   webhookURL(req.BaseURL, req.StreamID),
 		Secret:       token,
-		Instructions: "Send POST deliveries to webhook_url with header 'Authorization: Bearer <secret>' (or '?token=<secret>'). Call set_stream_secret with an empty string to accept unauthenticated deliveries.",
+		Instructions: "Send POST deliveries to webhook_url with header 'Authorization: Bearer <secret>' (or '?token=<secret>'). Call set_stream_secret with an empty string to accept unauthenticated deliveries — but then anyone who obtains this URL can post to your stream; the only protection left is the URL's unguessability.",
 	}, nil
 }
 

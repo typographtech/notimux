@@ -292,6 +292,26 @@ func TestGenericVerify(t *testing.T) {
 	}
 }
 
+// TestMetaCasingInsensitive pins the header-lookup contract: providers
+// send mixed-case headers, net/http canonicalizes both ends, and the
+// adapter allowlists must find them regardless.
+func TestMetaCasingInsensitive(t *testing.T) {
+	h := http.Header{}
+	h.Set("x-github-event", "push")
+	h.Set("x-github-delivery", "guid-case")
+	meta := (GitHubAdapter{}).Meta(Delivery{Header: h})
+	if meta["X-Github-Event"] != "push" || meta["X-Github-Delivery"] != "guid-case" {
+		t.Fatalf("github Meta casing mismatch: %v", meta)
+	}
+
+	swh := http.Header{}
+	swh.Set("WEBHOOK-ID", "msg_case")
+	swhMeta := (SWHAdapter{}).Meta(Delivery{Header: swh})
+	if swhMeta["webhook-id"] != "msg_case" {
+		t.Fatalf("swh Meta casing mismatch: %v", swhMeta)
+	}
+}
+
 func TestCapMeta(t *testing.T) {
 	m := map[string]string{}
 	for i := 0; i < maxMetaKeys+5; i++ {

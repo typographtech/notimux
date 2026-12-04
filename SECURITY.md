@@ -41,6 +41,14 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   Rows written before encryption was enabled are read through unchanged
   and re-seal on their next write. The SaaS path can bind the same
   mechanism to a KMS.
+- **Key lifecycle (current, honest):** there is no rotation mechanism
+  yet — one key decrypts every ingestion config. The versioned `enc1:`
+  storage prefix exists so a future scheme (`enc2` + re-seal on read)
+  can land without a migration; that plus KMS binding is the pre-SaaS
+  plan. A lost key makes stored HMAC secrets unrecoverable by design —
+  re-provision each stream's credential with `rotate_secret` (or
+  `set_stream_secret` for provider-generated secrets), which never
+  needs the old bytes.
 - **The core is content-blind by design** (ROADMAP §2), which keeps the
   blast radius of any payload-borne attack small: notimux stores bytes and
   relays them; interpretation happens in consumers.
