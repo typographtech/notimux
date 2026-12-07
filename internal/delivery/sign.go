@@ -49,11 +49,14 @@ func DecodeSecret(secret string) ([]byte, error) {
 // webhook-signature — "v1," + base64 of HMAC-SHA256 over
 // "id.timestamp.body" under secret.
 //
-// Event deliveries sign with the envelope's EventID as the webhook-id:
-// a redelivery carries the same id, so receivers dedup at-least-once
-// redeliveries by webhook-id. Non-event envelopes (verification, gap,
-// terminated) sign with a minted id — they assert no identity, the
-// same rule as minted EventIDs (ROADMAP.md §2 rule 4).
+// The webhook-id is the transport message identity, and MUST NOT be
+// derived from eventId (SEP-3415, confirmed against the conformance
+// suites 2026-12-07): eventId is upstream-controlled — a GitHub
+// delivery GUID or a sender's body-borne ID — so it can never become
+// notimux's message identity. The engine mints a fresh webhook-id per
+// delivery attempt; redelivery dedup is receiver-side, by the eventId
+// every event body carries. Non-event envelopes (verification, gap,
+// terminated) sign with minted ids too — this package never derives.
 func SignHeaders(secret []byte, id string, at time.Time, body []byte) map[string]string {
 	ts := strconv.FormatInt(at.Unix(), 10)
 	mac := hmac.New(sha256.New, secret)

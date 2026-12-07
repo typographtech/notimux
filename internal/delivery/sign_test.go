@@ -118,17 +118,20 @@ func TestSignerSatisfiesInboundSWHVerifier(t *testing.T) {
 	}
 }
 
-// TestSignHeadersStableAcrossRedeliveries is the at-least-once chaos
-// contract: a redelivery signs with the SAME webhook-id, so receivers
-// dedup by id. (Same id and timestamp inputs → same signature bytes.)
-func TestSignHeadersStableAcrossRedeliveries(t *testing.T) {
+// TestSignHeadersDistinctIdsDistinctSignatures: since SEP-3415 forbids
+// deriving the webhook-id from eventId, the per-attempt mint means each
+// redelivery signs different bytes under different ids — the receiver's
+// dedup key is the body's eventId, never the transport id. (The
+// engine-level duplicate-delivery chaos case lives in
+// internal/consumers/mcp/webhook_test.go, against the real receiver
+// harness.)
+func TestSignHeadersDistinctIdsDistinctSignatures(t *testing.T) {
 	_, secret := testSecret(t)
 	body := []byte(`{"n":1}`)
-	id := "evt_dedup"
 	at := time.Now().Truncate(time.Second)
-	h1 := SignHeaders(secret, id, at, body)
-	h2 := SignHeaders(secret, id, at, body)
-	if h1["webhook-signature"] != h2["webhook-signature"] {
-		t.Fatal("signature changed across redeliveries of the same event")
+	h1 := SignHeaders(secret, "msg_first", at, body)
+	h2 := SignHeaders(secret, "msg_second", at, body)
+	if h1["webhook-signature"] == h2["webhook-signature"] {
+		t.Fatal("distinct webhook-ids produced identical signatures")
 	}
 }

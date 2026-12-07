@@ -284,7 +284,11 @@ reference for ambiguous corners.
   webhook-out (Standard Webhooks `v1,` HMAC with the **client-supplied
   `whsec_`**, verification handshake before activation, delivery-time SSRF/IP
   validation with no redirects, `https`-only, retry/backoff via JetStream
-  durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes).
+  durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes). The
+  `webhook-id` is minted per delivery attempt and **MUST NOT be derived
+  from `eventId`** (SEP-3415) — `eventId` is upstream-controlled, so it
+  can never become notimux's message identity; receivers dedup
+  at-least-once redeliveries by the `eventId` every event body carries.
 - **Delivery credentials are consumer-owned**: the MCP consumer's
   subscription registry holds the per-subscription `whsec_` secrets and the
   subscription key `(principal, url, name, arguments)`; nothing else in the

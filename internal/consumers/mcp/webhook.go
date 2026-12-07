@@ -272,7 +272,19 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 	pctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
 	defer cancel()
 
-	resp, err := e.post(pctx, sub, secret, due.Envelope().EventID, body)
+	// The webhook-id is the transport message identity, minted per
+	// attempt — MUST NOT be derived from eventId (SEP-3415): eventId
+	// is upstream-controlled, and redelivery dedup belongs to the
+	// receiver, by the eventId every body carries.
+	id, merr := delivery.MintID("msg_", 16)
+	if merr != nil {
+		// CSPRNG failure (never in practice): leave the due in flight;
+		// the broker's AckWait redelivers it.
+		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, "delivery failed", now)
+		return
+	}
+
+	resp, err := e.post(pctx, sub, secret, id, body)
 	if err == nil {
 		defer resp.Body.Close()
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))

@@ -73,9 +73,13 @@ func newWebhookStack(t *testing.T, relaxGuard bool) (*httptest.Server, *store.St
 	return ts, st, log, queue, srv
 }
 
-// receivedPost is one callback POST as the receiver saw it.
+// receivedPost is one callback POST as the receiver saw it. Key is the
+// dedup identity the receiver actually uses: the body's eventId for
+// event posts (per SEP-3415 the webhook-id is a per-attempt message
+// identity, never derived from eventId), the webhook-id for envelopes.
 type receivedPost struct {
-	ID     string // webhook-id
+	ID     string // webhook-id — minted per attempt
+	Key    string // dedup identity (eventId for events)
 	SubID  string // X-MCP-Subscription-Id
 	TS     string // webhook-timestamp
 	Sig    string // webhook-signature
@@ -120,17 +124,32 @@ func (r *deliveryReceiver) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	// The dedup key a real receiver uses: the body's eventId for
+	// event posts (SEP-3415 — the webhook-id is a per-attempt message
+	// identity, never derived from eventId); the webhook-id for
+	// non-event envelopes.
 	id := req.Header.Get("webhook-id")
+	key := id
+	if probe.Type == "" {
+		var ev struct {
+			EventID string `json:"eventId"`
+		}
+		if json.Unmarshal(body, &ev) == nil && ev.EventID != "" {
+			key = ev.EventID
+		}
+	}
+
 	r.mu.Lock()
-	r.attempts[id]++
-	attempt := r.attempts[id]
+	r.attempts[key]++
+	attempt := r.attempts[key]
 	status := http.StatusOK
 	if r.failPolicy != nil {
-		status = r.failPolicy(id, attempt)
+		status = r.failPolicy(key, attempt)
 	}
 	delay := r.delay
 	r.posts = append(r.posts, receivedPost{
 		ID:     id,
+		Key:    key,
 		SubID:  req.Header.Get("X-MCP-Subscription-Id"),
 		TS:     req.Header.Get("webhook-timestamp"),
 		Sig:    req.Header.Get("webhook-signature"),
@@ -240,8 +259,8 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 	posts := recv.eventPosts()
 	wantIDs := []string{"evt_alpha", "evt_beta"}
 	for i, p := range posts {
-		if p.ID != wantIDs[i] {
-			t.Fatalf("post %d id = %q, want %q", i, p.ID, wantIDs[i])
+		if p.Key != wantIDs[i] {
+			t.Fatalf("post %d dedup key = %q, want %q", i, p.Key, wantIDs[i])
 		}
 		if p.SubID != res.ID {
 			t.Fatalf("post %d subscription id = %q, want %q", i, p.SubID, res.ID)
@@ -282,8 +301,9 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 
 // TestWebhookRetryThenSuccess is the duplicate-delivery chaos case
 // (ROADMAP.md §12): at-least-once means a failing receiver sees the
-// same event several times — and every redelivery carries the SAME
-// webhook-id, so receiver-side dedup by id actually works.
+// same event several times — each attempt under a FRESH webhook-id
+// (SEP-3415: never derived from eventId), so receiver-side dedup runs
+// on the body's eventId, which is stable across every redelivery.
 func TestWebhookRetryThenSuccess(t *testing.T) {
 	ctx := context.Background()
 	ts, st, log, _, _ := newWebhookStack(t, true)
@@ -313,10 +333,16 @@ func TestWebhookRetryThenSuccess(t *testing.T) {
 	if len(posts) != 3 {
 		t.Fatalf("posts = %d, want 3 (two failures, one success)", len(posts))
 	}
-	first := posts[0]
+	seenIDs := map[string]bool{}
 	for i, p := range posts {
-		if p.ID != first.ID {
-			t.Fatalf("post %d id = %q, want the stable %q", i, p.ID, first.ID)
+		// SEP-3415: the webhook-id is minted per attempt — every retry
+		// carries a fresh one, never derived from eventId.
+		if seenIDs[p.ID] {
+			t.Fatalf("post %d reused webhook-id %q across attempts", i, p.ID)
+		}
+		seenIDs[p.ID] = true
+		if p.Key != "evt_flaky" {
+			t.Fatalf("post %d body eventId = %q, want the stable evt_flaky", i, p.Key)
 		}
 		var body eventBody
 		if err := json.Unmarshal(p.Body, &body); err != nil || body.EventID != "evt_flaky" {
@@ -563,7 +589,7 @@ func TestWebhookOrderTolerance(t *testing.T) {
 		t.Fatalf("posts = %d, want 3", len(posts))
 	}
 	// The inversion: evt_second's success precedes evt_first's.
-	if posts[0].ID != "evt_first" || posts[1].ID != "evt_second" || posts[2].ID != "evt_first" {
+	if posts[0].Key != "evt_first" || posts[1].Key != "evt_second" || posts[2].Key != "evt_first" {
 		order := []string{posts[0].ID, posts[1].ID, posts[2].ID}
 		t.Fatalf("delivery order = %v, want [evt_first evt_second evt_first]", order)
 	}
@@ -697,7 +723,7 @@ func TestWebhookEngineWatermarkErrorSkipsSub(t *testing.T) {
 	// watermark, nothing else.
 	srv.engine.queue = queue
 	srv.engine.deliver(ctx, subB)
-	if posts := recv.eventPosts(); len(posts) != 1 || posts[0].ID != "evt_ctl" {
+	if posts := recv.eventPosts(); len(posts) != 1 || posts[0].Key != "evt_ctl" {
 		t.Fatalf("control delivery = %+v", posts)
 	}
 }
