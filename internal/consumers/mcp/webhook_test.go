@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -301,9 +302,10 @@ func TestWebhookDeliveryEndToEnd(t *testing.T) {
 
 // TestWebhookRetryThenSuccess is the duplicate-delivery chaos case
 // (ROADMAP.md §12): at-least-once means a failing receiver sees the
-// same event several times — each attempt under a FRESH webhook-id
-// (SEP-3415: never derived from eventId), so receiver-side dedup runs
-// on the body's eventId, which is stable across every redelivery.
+// same event several times — every retry of one message carries the
+// SAME webhook-id (SEP-3415: per-message identity, never derived from
+// eventId), so receiver-side dedup runs on the body's eventId, which
+// is stable across every redelivery.
 func TestWebhookRetryThenSuccess(t *testing.T) {
 	ctx := context.Background()
 	ts, st, log, _, _ := newWebhookStack(t, true)
@@ -333,14 +335,14 @@ func TestWebhookRetryThenSuccess(t *testing.T) {
 	if len(posts) != 3 {
 		t.Fatalf("posts = %d, want 3 (two failures, one success)", len(posts))
 	}
-	seenIDs := map[string]bool{}
+	// SEP-3415: the webhook-id is minted once per delivered message and
+	// REUSED across that message's retries — the three posts of this
+	// one event share a single id, which is never derived from the
+	// stable body eventId.
+	if posts[0].ID == "" || posts[1].ID != posts[0].ID || posts[2].ID != posts[0].ID {
+		t.Fatalf("retries did not reuse the message id: %q %q %q", posts[0].ID, posts[1].ID, posts[2].ID)
+	}
 	for i, p := range posts {
-		// SEP-3415: the webhook-id is minted per attempt — every retry
-		// carries a fresh one, never derived from eventId.
-		if seenIDs[p.ID] {
-			t.Fatalf("post %d reused webhook-id %q across attempts", i, p.ID)
-		}
-		seenIDs[p.ID] = true
 		if p.Key != "evt_flaky" {
 			t.Fatalf("post %d body eventId = %q, want the stable evt_flaky", i, p.Key)
 		}
@@ -391,10 +393,11 @@ func TestWebhookGiveUp(t *testing.T) {
 		t.Fatalf("attempts = %d after give-up, want 5", n)
 	}
 
-	// The receipt is categorical and visible on the status read path.
+	// The receipt is categorical (the spec's enum) and visible on the
+	// status read path: the final attempt was a 500.
 	again := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
-	if again.DeliveryStatus.LastError == nil || *again.DeliveryStatus.LastError != "delivery failed" {
-		t.Fatalf("lastError = %+v, want \"delivery failed\"", again.DeliveryStatus.LastError)
+	if again.DeliveryStatus.LastError == nil || *again.DeliveryStatus.LastError != "http_5xx" {
+		t.Fatalf("lastError = %+v, want http_5xx", again.DeliveryStatus.LastError)
 	}
 
 	// The subscription is not suspended (the deferred spec MAY): the
@@ -436,8 +439,8 @@ func TestWebhookGone(t *testing.T) {
 	}
 
 	again := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
-	if again.DeliveryStatus.LastError == nil || *again.DeliveryStatus.LastError != "callback gone" {
-		t.Fatalf("lastError = %+v, want \"callback gone\"", again.DeliveryStatus.LastError)
+	if again.DeliveryStatus.LastError == nil || *again.DeliveryStatus.LastError != "http_4xx" {
+		t.Fatalf("lastError = %+v, want http_4xx", again.DeliveryStatus.LastError)
 	}
 }
 
@@ -681,7 +684,7 @@ func TestWebhookEngineWatermarkErrorSkipsSub(t *testing.T) {
 			CreatedAt:    now,
 			UpdatedAt:    now,
 		}
-		if err := st.UpsertWebhookSubscription(ctx, &sub); err != nil {
+		if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
 			t.Fatalf("upsert sub: %v", err)
 		}
 		appendEnvelope(t, log, strm.ID, eventID, now)
@@ -736,10 +739,11 @@ func (b brokenWatermark) Watermark(context.Context, string, string) (int64, erro
 	return 0, errors.New("queue unavailable")
 }
 
-// TestWebhookExpiredGrantSwept exercises the engine's TTL sweep
-// (ROADMAP.md §4, the one sweeper M6 adds) without waiting out a real
-// grant: an already-expired active row is torn down on the next pass.
-func TestWebhookExpiredGrantSwept(t *testing.T) {
+// TestWebhookExpiredGrantLifecycle pins the SEP-3415 lease semantics:
+// an expired grant is SUSPENDED (pending intact, refresh reactivates)
+// and only swept once the lease is 24h lapsed. Expiry is not
+// revocation — no terminated envelope either way.
+func TestWebhookExpiredGrantLifecycle(t *testing.T) {
 	ctx := context.Background()
 	_, st, _, _, _ := newWebhookStack(t, true)
 
@@ -749,28 +753,162 @@ func TestWebhookExpiredGrantSwept(t *testing.T) {
 
 	acct, streamID, _ := streamWithSource(t, st, "github")
 	now := time.Now()
-	if err := st.UpsertWebhookSubscription(ctx, &store.WebhookSubscription{
-		ID:           "sub_expired",
-		OwnerAccount: acct.ID,
-		StreamID:     streamID,
-		URL:          rs.URL,
-		EventName:    "github.webhook",
-		Arguments:    string(pollArgs(streamID)),
-		Secret:       testWhsec(t),
-		Status:       store.WebhookSubActive,
-		ExpiresAt:    now.Add(-time.Hour),
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}); err != nil {
-		t.Fatalf("upsert expired grant: %v", err)
+	upsert := func(id string, expiresAt time.Time) {
+		t.Helper()
+		sub := store.WebhookSubscription{
+			ID:           id,
+			OwnerAccount: acct.ID,
+			StreamID:     streamID,
+			URL:          rs.URL,
+			EventName:    "github.webhook",
+			Arguments:    string(pollArgs(streamID)),
+			Secret:       testWhsec(t),
+			Status:       store.WebhookSubActive,
+			ExpiresAt:    expiresAt,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
+			t.Fatalf("upsert %s: %v", id, err)
+		}
 	}
 
-	waitFor(t, 2*time.Second, "the expired grant swept", func() bool {
-		_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	// Lapsed an hour ago: suspended, retained — a refresh can still
+	// reactivate it.
+	upsert("sub_lapsed", now.Add(-time.Hour))
+	time.Sleep(150 * time.Millisecond)
+	if _, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); err != nil {
+		t.Fatalf("lapsed grant was swept within the grace window: %v", err)
+	}
+
+	// Lapsed beyond the grace window: swept.
+	old := now.Add(-25 * time.Hour)
+	upsert("sub_ancient", old)
+	waitFor(t, 2*time.Second, "the long-lapsed grant swept", func() bool {
+		_, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+"/ancient", "github.webhook", string(pollArgs(streamID)))
 		return errors.Is(err, store.ErrNotFound)
 	})
-	// Expiry is not revocation: no terminated envelope.
+	// Expiry is not revocation: no terminated envelope, either case.
 	if posts := recv.envelopePosts("terminated"); len(posts) != 0 {
 		t.Fatalf("expiry emitted %d terminated envelopes", len(posts))
+	}
+}
+
+// TestWebhookRefreshReactivatesSuspendedGrant closes the
+// refresh-reactivates loop (SEP-3415): a subscription whose lease
+// lapsed is suspended with pending intact; the refresh's idempotent
+// upsert reactivates it and the pending event delivers.
+func TestWebhookRefreshReactivatesSuspendedGrant(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+
+	appendEnvelope(t, log, streamID, "evt_before_lapse", time.Now())
+	waitFor(t, 3*time.Second, "delivery before the lapse", func() bool {
+		return recv.attemptsFor("evt_before_lapse") == 1
+	})
+
+	// Lapse the lease directly (within the grace window).
+	sub, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("row: %v", err)
+	}
+	sub.ExpiresAt = time.Now().Add(-time.Minute)
+	sub.UpdatedAt = time.Now()
+	if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
+		t.Fatalf("lapse: %v", err)
+	}
+
+	// While suspended, nothing delivers.
+	appendEnvelope(t, log, streamID, "evt_while_suspended", time.Now())
+	time.Sleep(300 * time.Millisecond)
+	if recv.attemptsFor("evt_while_suspended") != 0 {
+		t.Fatal("event delivered while the grant was suspended")
+	}
+
+	// The refresh reactivates the same subscription (same id — the id
+	// is derived over the key) and the pending event delivers.
+	refreshed := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+	waitFor(t, 3*time.Second, "the pending event after reactivation", func() bool {
+		return recv.attemptsFor("evt_while_suspended") == 1
+	})
+	row, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("row after refresh: %v", err)
+	}
+	if row.ID != refreshed.ID || row.Status != store.WebhookSubActive {
+		t.Fatalf("refresh did not reactivate the same subscription: %s %s", row.ID, row.Status)
+	}
+}
+
+// TestWebhookRotationDualSigns pins the rotation grace (SEP-3415
+// SHOULD, store migration 0005): a refresh's new secret keeps the
+// previous one valid for a short window, and every delivery in that
+// window carries both signatures.
+func TestWebhookRotationDualSigns(t *testing.T) {
+	ctx := context.Background()
+	ts, st, log, _, _ := newWebhookStack(t, true)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	oldSecret := testWhsec(t)
+	newSecret := testWhsec(t)
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	// Original subscription under the old secret.
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, oldSecret, nil)
+	appendEnvelope(t, log, streamID, "evt_pre_rotation", time.Now())
+	waitFor(t, 3*time.Second, "pre-rotation delivery", func() bool {
+		return recv.attemptsFor("evt_pre_rotation") == 1
+	})
+
+	// The refresh rotates the secret.
+	mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, newSecret, nil)
+	appendEnvelope(t, log, streamID, "evt_post_rotation", time.Now())
+	waitFor(t, 3*time.Second, "post-rotation delivery", func() bool {
+		return recv.attemptsFor("evt_post_rotation") == 1
+	})
+
+	post := recv.eventPosts()[1]
+	if post.ID == "evt_pre_rotation" {
+		post = recv.eventPosts()[0]
+	}
+	// Two v1 fields, one under each secret.
+	fields := strings.Fields(post.Sig)
+	if len(fields) != 2 || !strings.HasPrefix(fields[0], "v1,") || !strings.HasPrefix(fields[1], "v1,") {
+		t.Fatalf("rotation delivery not dual-signed: %q", post.Sig)
+	}
+	oldBytes, _ := delivery.DecodeSecret(oldSecret)
+	newBytes, _ := delivery.DecodeSecret(newSecret)
+	matched := map[string]bool{}
+	for _, field := range fields {
+		sig := strings.TrimPrefix(field, "v1,")
+		mac := hmac.New(sha256.New, oldBytes)
+		mac.Write([]byte(post.ID + "." + post.TS + "."))
+		mac.Write(post.Body)
+		if base64.StdEncoding.EncodeToString(mac.Sum(nil)) == sig {
+			matched["old"] = true
+			continue
+		}
+		mac = hmac.New(sha256.New, newBytes)
+		mac.Write([]byte(post.ID + "." + post.TS + "."))
+		mac.Write(post.Body)
+		if base64.StdEncoding.EncodeToString(mac.Sum(nil)) == sig {
+			matched["new"] = true
+		}
+	}
+	if !matched["old"] || !matched["new"] {
+		t.Fatalf("dual signature did not cover both secrets: %v", matched)
 	}
 }

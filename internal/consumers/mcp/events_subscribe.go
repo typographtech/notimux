@@ -1,19 +1,26 @@
-// The MCP Events consumer, webhook-out mode (M6 of ROADMAP.md §6):
-// events/subscribe and events/unsubscribe. A subscription is a finite
-// grant keyed on (principal, callback URL, event type, canonical
-// arguments); the whsec_ secret is client-supplied; the callback
-// proves liveness once per (principal, URL) through the signed
-// challenge/echo handshake; deliveries themselves are Standard-
-// Webhooks-signed POSTs made by the engine (webhook.go).
+// The MCP Events consumer, webhook-out mode (M6 of ROADMAP.md §6, wire
+// contract corrected against the official conformance suite
+// 2026-12-08): events/subscribe and events/unsubscribe. A subscription
+// is a lease keyed on (principal, delivery.url, name, canonical
+// arguments); the whsec_ secret is client-supplied; the callback proves
+// liveness once per (principal, URL) through the signed challenge/echo
+// handshake; deliveries themselves are Standard-Webhooks-signed POSTs
+// made by the engine (webhook.go).
 //
-// M7 conformance pins the exact wire names this file guesses at:
-// ttlSeconds as the TTL parameter and the terminated/gap envelope
-// shapes. The guesses are recorded here in advance so a conformance
-// diff is a deliberate edit, not a surprise.
+// Wire shapes are the suite's, not guesses: subscribe params nest the
+// target under `delivery` and carry `ttlMs` (clamped, never rejected);
+// the response is {id, refreshBefore, cursor, truncated,
+// deliveryStatus} with the id derived deterministically over the key;
+// unsubscribe answers an empty result. The one deliberate divergence:
+// an explicit ttlMs:null (a no-expiry request) is answered with
+// notimux's finite default — allowed by the suite, matching the
+// ROADMAP's finite-grants-only stance (§6, §14).
 package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"time"
@@ -21,7 +28,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/typograph/notimux/internal/auth"
 	"github.com/typograph/notimux/internal/delivery"
 	"github.com/typograph/notimux/internal/store"
 )
@@ -34,48 +40,70 @@ const (
 	codeCallbackEndpoint = -32027
 )
 
-// TTL bounds: finite grants only — no-expiry is a deliberate non-goal
-// (ROADMAP.md §6, matching the TS reference engine's punt). Rejected
-// values error rather than clamp: silent policy changes to a security
-// grant are the wrong kind of quiet.
+// TTL bounds (SEP-3415: clamping announces itself via refreshBefore —
+// there is no rejection path for TTL values). A suggestion outside the
+// bounds is clamped, not refused; omitted or null means the server
+// default.
 const (
-	minSubscribeTTL      = time.Minute
-	defaultSubscribeTTL  = 7 * 24 * time.Hour
-	maxSubscribeTTL      = 30 * 24 * time.Hour
+	minSubscribeTTLMs   = int64(60_000) // one minute
+	maxSubscribeTTLMs   = int64(30 * 24 * 3600 * 1000)
+	defaultSubscribeTTL = 7 * 24 * time.Hour
+)
+
+// secretRotationGrace is how long a replaced delivery secret stays
+// valid: in-flight deliveries dual-sign so receivers verify under
+// either (SEP-3415 rotation SHOULD; store migration 0005).
+const secretRotationGrace = time.Hour
+
+const (
 	verificationCacheTTL = 24 * time.Hour
 	verificationTimeout  = 10 * time.Second
 )
 
-// SubscribeEventsParams per the spec: name + arguments identify the
-// subscription (same identity as poll/stream); url and secret are the
-// webhook-out delivery target and its client-supplied signing key;
-// ttlSeconds bounds the grant.
-type SubscribeEventsParams struct {
-	mcp.ParamsBase
-	Name       string          `json:"name"`
-	Arguments  json.RawMessage `json:"arguments,omitempty"`
-	URL        string          `json:"url"`
-	Secret     string          `json:"secret"`
-	TtlSeconds *int64          `json:"ttlSeconds,omitempty"`
+// SubscribeDelivery is the webhook target and credential, nested under
+// `delivery` per the spec: mode, the https callback URL, and the
+// client-supplied whsec_ signing secret.
+type SubscribeDelivery struct {
+	Mode   string `json:"mode,omitempty"`
+	URL    string `json:"url"`
+	Secret string `json:"secret"`
 }
 
-// DeliveryStatus is the subscription's visible state — categorical
-// errors only, never response bytes (ROADMAP.md §6, no oracle). It
-// rides the subscribe result; the idempotent re-subscribe doubles as
-// its read path.
+// SubscribeEventsParams per the spec: name + arguments identify the
+// subscription (same identity as poll/stream); delivery carries the
+// webhook target; ttlMs bounds the grant (number | null; null requests
+// no-expiry, which notimux answers with its finite default).
+type SubscribeEventsParams struct {
+	mcp.ParamsBase
+	Name      string            `json:"name"`
+	Arguments json.RawMessage   `json:"arguments,omitempty"`
+	Delivery  SubscribeDelivery `json:"delivery"`
+	TtlMs     *int64            `json:"ttlMs,omitempty"`
+}
+
+// DeliveryStatus is the subscription's visible state — active, the
+// last successful delivery, and a categorical lastError from the
+// spec's enum (connection_refused, timeout, tls_error, http_4xx,
+// http_5xx, challenge_failed) — never response bytes (ROADMAP.md §6,
+// no oracle). It rides the subscribe result; the idempotent
+// re-subscribe doubles as its read path.
 type DeliveryStatus struct {
 	Active         bool       `json:"active"`
-	ExpiresAt      time.Time  `json:"expiresAt"`
 	LastDeliveryAt *time.Time `json:"lastDeliveryAt,omitempty"`
 	LastError      *string    `json:"lastError,omitempty"`
 }
 
-// SubscribeEventsResult per the spec; resultType "complete" explicit
-// (see ListEventsResult).
+// SubscribeEventsResult per the spec: the deterministic id, the
+// authoritative grant (refreshBefore, always present, nullable — ours
+// is never null), the safe-to-persist watermark cursor, and truncation
+// of the position it starts from.
 type SubscribeEventsResult struct {
 	mcp.ResultBase
 	ResultType     string         `json:"resultType"`
 	ID             string         `json:"id"`
+	RefreshBefore  *time.Time     `json:"refreshBefore"`
+	Cursor         string         `json:"cursor"`
+	Truncated      bool           `json:"truncated"`
 	DeliveryStatus DeliveryStatus `json:"deliveryStatus"`
 }
 
@@ -88,11 +116,10 @@ type UnsubscribeEventsParams struct {
 	URL       string          `json:"url"`
 }
 
-// UnsubscribeEventsResult per the spec.
+// UnsubscribeEventsResult: an empty Result, per the spec.
 type UnsubscribeEventsResult struct {
 	mcp.ResultBase
 	ResultType string `json:"resultType"`
-	ID         string `json:"id"`
 }
 
 // registerEventsSubscribe wires the webhook-out methods. Registered
@@ -113,7 +140,7 @@ func (s *Server) registerEventsSubscribe() {
 // canonicalArguments re-marshals the subscription arguments through a
 // struct, so key order and whitespace can never split one logical
 // subscription into two registry rows.
-func canonicalArguments(raw json.RawMessage, _ eventType) (pollArguments, string, error) {
+func canonicalArguments(raw json.RawMessage) (pollArguments, string, error) {
 	var args pollArguments
 	if len(raw) == 0 {
 		return pollArguments{}, "", errInvalidParams("arguments are required")
@@ -126,6 +153,32 @@ func canonicalArguments(raw json.RawMessage, _ eventType) (pollArguments, string
 		return pollArguments{}, "", errInvalidParams("arguments are not canonicalizable")
 	}
 	return args, string(canon), nil
+}
+
+// subscriptionID derives the spec's deterministic id over the key: a
+// truncated SHA-256 of the canonical key serialization. A refresh
+// addresses the same subscription even across an unsubscribe cycle,
+// and a leaked id gains a caller nothing (it is never input).
+func subscriptionID(owner, url, name, args string) string {
+	h := sha256.Sum256([]byte(owner + "\x00" + url + "\x00" + name + "\x00" + args))
+	return "sub_" + base64.RawURLEncoding.EncodeToString(h[:16])
+}
+
+// ttlFromSuggestion clamps the client's ttlMs suggestion into the
+// server's bounds — never rejects (SEP-3415: the grant announces itself
+// via refreshBefore; there is no rejection path). nil (omitted or an
+// explicit no-expiry request) means the server default.
+func ttlFromSuggestion(ms *int64) time.Duration {
+	if ms == nil {
+		return defaultSubscribeTTL
+	}
+	if *ms < minSubscribeTTLMs {
+		return time.Duration(minSubscribeTTLMs) * time.Millisecond
+	}
+	if *ms > maxSubscribeTTLMs {
+		return time.Duration(maxSubscribeTTLMs) * time.Millisecond
+	}
+	return time.Duration(*ms) * time.Millisecond
 }
 
 func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (*SubscribeEventsResult, error) {
@@ -141,7 +194,7 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	if !ok {
 		return nil, errNotFoundEvent(params.Name)
 	}
-	args, canon, err := canonicalArguments(params.Arguments, et)
+	args, canon, err := canonicalArguments(params.Arguments)
 	if err != nil {
 		return nil, err
 	}
@@ -152,22 +205,17 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	if et.source != "" && st.Source != et.source {
 		return nil, errForbidden("event type does not serve this stream's source")
 	}
-
-	if _, err := delivery.ValidateURL(params.URL); err != nil {
-		return nil, errInvalidParams("url: " + err.Error())
+	if params.Delivery.Mode != "" && params.Delivery.Mode != "webhook" {
+		return nil, errInvalidParams("delivery.mode must be webhook")
 	}
-	secret, err := delivery.DecodeSecret(params.Secret)
+	if _, err := delivery.ValidateURL(params.Delivery.URL); err != nil {
+		return nil, errInvalidParams("delivery.url: " + err.Error())
+	}
+	secret, err := delivery.DecodeSecret(params.Delivery.Secret)
 	if err != nil {
-		return nil, errInvalidParams("secret: " + err.Error())
+		return nil, errInvalidParams("delivery.secret: " + err.Error())
 	}
-
-	ttl := defaultSubscribeTTL
-	if params.TtlSeconds != nil {
-		ttl = time.Duration(*params.TtlSeconds) * time.Second
-		if ttl < minSubscribeTTL || ttl > maxSubscribeTTL {
-			return nil, errInvalidParams("ttlSeconds must be between 60 and 2592000 seconds")
-		}
-	}
+	ttl := ttlFromSuggestion(params.TtlMs)
 
 	now := time.Now()
 	// The per-(principal, url) verification cache (spec): a callback
@@ -180,7 +228,7 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// supplied both the URL and the secret, and every delivery is
 	// signed under the secret the receiver chose for itself — the
 	// handshake's only job is "this URL is live and answers."
-	verified, err := s.opts.Store.WebhookVerifiedWithin(ctx, owner.ID, params.URL, verificationCacheTTL)
+	verified, err := s.opts.Store.WebhookVerifiedWithin(ctx, owner.ID, params.Delivery.URL, verificationCacheTTL)
 	if err != nil {
 		return nil, errInternal("verification cache unavailable")
 	}
@@ -189,26 +237,24 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		status = store.WebhookSubActive
 	}
 
-	// Idempotent upsert: the identity key survives, a fresh secret and
-	// TTL take effect, and the row's pre-existing id is kept.
-	id, err := auth.NewID("sub")
-	if err != nil {
-		return nil, errInternal("id mint failed")
-	}
+	// Idempotent upsert: the identity key survives (the id is derived,
+	// so even a row deleted long ago addresses the same subscription),
+	// a fresh secret and TTL take effect, and a changed secret keeps
+	// the previous one valid for the rotation grace.
 	sub := store.WebhookSubscription{
-		ID:           id,
+		ID:           subscriptionID(owner.ID, params.Delivery.URL, et.Name, canon),
 		OwnerAccount: owner.ID,
 		StreamID:     args.Stream,
-		URL:          params.URL,
+		URL:          params.Delivery.URL,
 		EventName:    et.Name,
 		Arguments:    canon,
-		Secret:       params.Secret,
+		Secret:       params.Delivery.Secret,
 		Status:       status,
 		ExpiresAt:    now.Add(ttl),
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
-	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub); err != nil {
+	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
 		return nil, errInternal("subscription store unavailable")
 	}
 
@@ -225,16 +271,21 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		sub.Status = store.WebhookSubActive
 	}
 
-	// The grant starts at the current tail — subscribe carries no
-	// cursor; the queue's null-cursor semantics (a null cursor starts
-	// from now) apply. An existing consumer keeps its state (the seam
-	// contract), so a re-subscribe never rewinds or duplicates.
-	tail, err := s.log().Tail(ctx, args.Stream)
-	if err != nil {
-		return nil, errInternal("log unavailable")
-	}
-	if err := s.opts.Queue.Ensure(ctx, args.Stream, sub.ID, tail); err != nil {
+	// The grant's position: the watermark the queue starts (or
+	// resumed) from — the same safe-to-persist cursor the response
+	// returns and every delivery carries. An existing consumer keeps
+	// its state (the seam contract), so a refresh never rewinds or
+	// duplicates; a reactivation resumes its pending set.
+	if err := s.opts.Queue.Ensure(ctx, args.Stream, sub.ID, currentTail(ctx, s, args.Stream)); err != nil {
 		return nil, errInternal("delivery queue unavailable")
+	}
+	wm, err := s.opts.Queue.Watermark(ctx, args.Stream, sub.ID)
+	if err != nil {
+		return nil, errInternal("delivery queue unavailable")
+	}
+	truncated := false
+	if oldest, has, oerr := s.log().OldestSeq(ctx, args.Stream); oerr == nil && has && wm < oldest-1 {
+		truncated = true
 	}
 
 	s.opts.Logger.Info("webhook subscription upserted",
@@ -242,19 +293,32 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 		"stream_id", args.Stream,
 		"owner_account", owner.ID,
 		"event_name", et.Name,
-		"expires_at", sub.ExpiresAt.Format(time.RFC3339),
+		"refresh_before", sub.ExpiresAt.Format(time.RFC3339),
 	)
 
+	refreshBefore := sub.ExpiresAt // always present; null only if the client asked for no-expiry, which we never grant
 	return &SubscribeEventsResult{
-		ResultType: "complete",
-		ID:         sub.ID,
+		ResultType:    "complete",
+		ID:            sub.ID,
+		RefreshBefore: &refreshBefore,
+		Cursor:        encodePollCursor(args.Stream, wm),
+		Truncated:     truncated,
 		DeliveryStatus: DeliveryStatus{
 			Active:         sub.Status == store.WebhookSubActive,
-			ExpiresAt:      sub.ExpiresAt,
 			LastDeliveryAt: sub.LastDeliveryAt,
 			LastError:      sub.LastError,
 		},
 	}, nil
+}
+
+// currentTail is the grant's null-cursor start position for a fresh
+// subscription (an existing consumer ignores it).
+func currentTail(ctx context.Context, s *Server, streamID string) int64 {
+	tail, err := s.log().Tail(ctx, streamID)
+	if err != nil {
+		return 0
+	}
+	return tail
 }
 
 // verifyCallback runs the handshake with its own timeout; a hanging
@@ -286,7 +350,7 @@ func (s *Server) unsubscribe(ctx context.Context, params *UnsubscribeEventsParam
 	if !ok {
 		return nil, errNotFoundEvent(params.Name)
 	}
-	_, canon, err := canonicalArguments(params.Arguments, et)
+	_, canon, err := canonicalArguments(params.Arguments)
 	if err != nil {
 		return nil, err
 	}
@@ -305,7 +369,8 @@ func (s *Server) unsubscribe(ctx context.Context, params *UnsubscribeEventsParam
 		"stream_id", sub.StreamID,
 		"owner_account", owner.ID,
 	)
-	return &UnsubscribeEventsResult{ResultType: "complete", ID: sub.ID}, nil
+	// The spec: an empty result.
+	return &UnsubscribeEventsResult{ResultType: "complete"}, nil
 }
 
 // callbackReason maps handshake failures to categorical strings — no

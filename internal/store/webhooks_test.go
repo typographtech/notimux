@@ -42,7 +42,7 @@ func TestStalePendingSweepUsesUpdatedNotCreated(t *testing.T) {
 	// The original subscribe, two days ago (pending — its handshake
 	// crashed then, or it is simply the row a renewal will land on).
 	original := newWebhookRow(acct.ID, "sub_orig", WebhookSubPending, old, old)
-	if err := st.UpsertWebhookSubscription(ctx, &original); err != nil {
+	if err := st.UpsertWebhookSubscription(ctx, &original, time.Hour); err != nil {
 		t.Fatalf("upsert original: %v", err)
 	}
 
@@ -55,7 +55,7 @@ func TestStalePendingSweepUsesUpdatedNotCreated(t *testing.T) {
 	renewal.Secret = "whsec_renewed"
 	renewal.Status = WebhookSubPending
 	renewal.UpdatedAt = fresh
-	if err := st.UpsertWebhookSubscription(ctx, &renewal); err != nil {
+	if err := st.UpsertWebhookSubscription(ctx, &renewal, time.Hour); err != nil {
 		t.Fatalf("upsert renewal: %v", err)
 	}
 	if renewal.ID != original.ID {
@@ -64,7 +64,7 @@ func TestStalePendingSweepUsesUpdatedNotCreated(t *testing.T) {
 
 	// A genuinely crashed handshake on another key: stale everywhere.
 	crashed := newWebhookRow(acct.ID, "sub_dead", WebhookSubPending, old, old)
-	if err := st.UpsertWebhookSubscription(ctx, &crashed); err != nil {
+	if err := st.UpsertWebhookSubscription(ctx, &crashed, time.Hour); err != nil {
 		t.Fatalf("upsert crashed: %v", err)
 	}
 

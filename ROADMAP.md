@@ -285,10 +285,31 @@ reference for ambiguous corners.
   `whsec_`**, verification handshake before activation, delivery-time SSRF/IP
   validation with no redirects, `https`-only, retry/backoff via JetStream
   durable consumers, `deliveryStatus`, `gap`/`terminated` envelopes). The
-  `webhook-id` is minted per delivery attempt and **MUST NOT be derived
+  `webhook-id` is minted per delivered message and **MUST NOT be derived
   from `eventId`** (SEP-3415) — `eventId` is upstream-controlled, so it
   can never become notimux's message identity; receivers dedup
   at-least-once redeliveries by the `eventId` every event body carries.
+  **Wire contract, corrected against the official conformance suite
+  (2026-12-08, sep-3415.yaml at b08e4f9d; supersedes the M6-guessed
+  names):** subscribe params are `{name, arguments, delivery:{mode,
+  url, secret}, ttlMs}` — TTL values clamp to the server's bounds and
+  announce the grant via `refreshBefore`; there is no rejection path
+  (an explicit `ttlMs: null` requests no-expiry; notimux answers with
+  its finite default, which the suite grades as allowed). The response
+  is `{id, refreshBefore, cursor, truncated, deliveryStatus}` — `id`
+  derived deterministically over the key (truncated SHA-256), so a
+  refresh after even an unsubscribe cycle addresses the same
+  subscription; `refreshBefore` (always present, nullable) is the
+  authoritative grant; `cursor` is the safe-to-persist watermark.
+  `deliveryStatus.lastError` is from the spec's enum
+  (`connection_refused`, `timeout`, `tls_error`, `http_4xx`,
+  `http_5xx`, `challenge_failed`) — never raw endpoint responses.
+  Expiry is a lapsed lease, not deletion: the engine suspends an
+  expired subscription (pending intact) and a refresh reactivates it;
+  rows are GC'd only after a 24h grace past `refreshBefore`. Rotation
+  dual-signs: a refresh's new secret keeps the previous one valid for
+  a short window so in-flight deliveries verify under either.
+  Unsubscribe answers an empty result.
 - **Delivery credentials are consumer-owned**: the MCP consumer's
   subscription registry holds the per-subscription `whsec_` secrets and the
   subscription key `(principal, url, name, arguments)`; nothing else in the

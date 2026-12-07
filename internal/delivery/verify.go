@@ -67,7 +67,7 @@ func VerifyCallback(ctx context.Context, client *http.Client, url, subID string,
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-MCP-Subscription-Id", subID)
-	for k, v := range SignHeaders(secret, id, time.Now(), body) {
+	for k, v := range SignHeaders([][]byte{secret}, id, time.Now(), body) {
 		req.Header.Set(k, v)
 	}
 

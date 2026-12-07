@@ -56,13 +56,18 @@ func subscribeClient(ctx context.Context, t *testing.T, serverURL, token string)
 	return cs
 }
 
-func mustSubscribe(ctx context.Context, t *testing.T, cs *mcp.ClientSession, name, stream, url, secret string, ttl *int64) *SubscribeEventsResult {
-	t.Helper()
-	params := &SubscribeEventsParams{Name: name, Arguments: pollArgs(stream), URL: url, Secret: secret}
-	if ttl != nil {
-		params.TtlSeconds = ttl
+func subscribeParams(name, stream, url, secret string, ttlMs *int64) *SubscribeEventsParams {
+	return &SubscribeEventsParams{
+		Name:      name,
+		Arguments: pollArgs(stream),
+		Delivery:  SubscribeDelivery{Mode: "webhook", URL: url, Secret: secret},
+		TtlMs:     ttlMs,
 	}
-	res, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, params)
+}
+
+func mustSubscribe(ctx context.Context, t *testing.T, cs *mcp.ClientSession, name, stream, url, secret string, ttlMs *int64) *SubscribeEventsResult {
+	t.Helper()
+	res, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, subscribeParams(name, stream, url, secret, ttlMs))
 	if err != nil {
 		t.Fatalf("subscribe: %v", err)
 	}
@@ -71,13 +76,9 @@ func mustSubscribe(ctx context.Context, t *testing.T, cs *mcp.ClientSession, nam
 
 // subscribeExpectCode asserts the wire error (spec-literal table
 // helper, mirroring pollExpectCode).
-func subscribeExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSession, name, stream, url, secret string, ttl *int64, wantCode int64, wantData ...string) {
+func subscribeExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSession, name, stream, url, secret string, ttlMs *int64, wantCode int64, wantData ...string) {
 	t.Helper()
-	params := &SubscribeEventsParams{Name: name, Arguments: pollArgs(stream), URL: url, Secret: secret}
-	if ttl != nil {
-		params.TtlSeconds = ttl
-	}
-	_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, params)
+	_, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, subscribeParams(name, stream, url, secret, ttlMs))
 	if err == nil {
 		t.Fatalf("expected error %d, got success", wantCode)
 	}
@@ -149,11 +150,23 @@ func TestSubscribeHappyPath(t *testing.T) {
 	if !res.DeliveryStatus.Active {
 		t.Fatalf("deliveryStatus: %+v", res.DeliveryStatus)
 	}
-	if d := time.Until(res.DeliveryStatus.ExpiresAt); d < 6*24*time.Hour || d > 8*24*time.Hour {
-		t.Fatalf("default TTL out of range: %v", d)
+	// refreshBefore: the authoritative grant, always present (ours is
+	// never null), within the default TTL's reach.
+	if res.RefreshBefore == nil {
+		t.Fatal("refreshBefore missing")
 	}
-	if before.After(res.DeliveryStatus.ExpiresAt) {
-		t.Fatal("expiry in the past")
+	if d := time.Until(*res.RefreshBefore); d < 6*24*time.Hour || d > 8*24*time.Hour {
+		t.Fatalf("default grant out of range: %v", d)
+	}
+	if before.After(*res.RefreshBefore) {
+		t.Fatal("grant in the past")
+	}
+	// cursor: the fresh watermark the queue starts from.
+	if _, err := decodePollCursor(res.Cursor, streamID); err != nil {
+		t.Fatalf("cursor: %v", err)
+	}
+	if res.Truncated {
+		t.Fatal("fresh grant must not be truncated")
 	}
 	if recv.verifications != 1 {
 		t.Fatalf("handshakes = %d, want 1", recv.verifications)
@@ -169,6 +182,39 @@ func TestSubscribeHappyPath(t *testing.T) {
 	if sub.Secret == "" {
 		t.Fatal("registry row lost the secret")
 	}
+}
+
+// TestSubscribeDeterministicID: the id is derived over the key, so a
+// refresh — even after a full unsubscribe — addresses the same
+// subscription.
+func TestSubscribeDeterministicID(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _, _ := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
+
+	// Unsubscribe, then subscribe the same key again: same id.
+	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), URL: rs.URL}
+	if _, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe, params); err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
+	again := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
+	if again.ID != first.ID {
+		t.Fatalf("re-subscribe after unsubscribe minted a new id: %q vs %q", again.ID, first.ID)
+	}
+	// And the id is a function of the key: another key gets another id.
+	other := mustSubscribe(ctx, t, cs, "webhook.received", streamID, rs.URL+"/other", testWhsec(t), nil)
+	if other.ID == first.ID {
+		t.Fatal("two different keys derived the same id")
+	}
+	_ = acct
 }
 
 func TestSubscribeIdempotentKey(t *testing.T) {
@@ -195,6 +241,43 @@ func TestSubscribeIdempotentKey(t *testing.T) {
 	}
 }
 
+// TestSubscribeTTLMsClamps: the spec has no rejection path for TTL
+// values — a suggestion outside the bounds is clamped and the grant
+// announces itself via refreshBefore (spec-literal rows
+// ttl-no-rejection-path, ttl-refresh-before-lte-suggestion).
+func TestSubscribeTTLMsClamps(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _, _ := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	_, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	absurdLow, absurdHigh := int64(1), int64(365*24*3600*1000)
+	for _, tc := range []struct {
+		label string
+		ttl   *int64
+		min   time.Duration // granted window must be at least…
+		max   time.Duration // …and at most
+	}{
+		{"below the floor clamps to it", &absurdLow, 55 * time.Second, 65 * time.Second},
+		{"above the ceiling clamps to it", &absurdHigh, 29 * 24 * time.Hour, 31 * 24 * time.Hour},
+		{"null means the server default", nil, 6 * 24 * time.Hour, 8 * 24 * time.Hour},
+	} {
+		res := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), tc.ttl)
+		if res.RefreshBefore == nil {
+			t.Fatalf("%s: no grant", tc.label)
+		}
+		d := time.Until(*res.RefreshBefore)
+		if d < tc.min || d > tc.max {
+			t.Fatalf("%s: grant %v, want within [%v, %v]", tc.label, d, tc.min, tc.max)
+		}
+	}
+}
+
 func TestSubscribeValidationTable(t *testing.T) {
 	ctx := context.Background()
 	ts, st, _, _, _ := newWebhookStack(t, true)
@@ -207,22 +290,21 @@ func TestSubscribeValidationTable(t *testing.T) {
 	_, _, foreignToken := streamWithSource(t, st, "github")
 	cs := subscribeClient(ctx, t, ts.URL, token)
 
-	ttlLow, ttlHigh := int64(59), int64(2592001)
-
 	t.Run("http url", func(t *testing.T) {
-		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, "http://127.0.0.1:9/x", testWhsec(t), nil, -32602, "url")
+		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, "http://127.0.0.1:9/x", testWhsec(t), nil, -32602, "delivery.url")
+	})
+	t.Run("non-webhook delivery mode", func(t *testing.T) {
+		p := subscribeParams("github.webhook", streamID, rs.URL, testWhsec(t), nil)
+		p.Delivery.Mode = "carrier-pigeon"
+		if _, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](ctx, cs, eventsMethodSubscribe, p); err == nil {
+			t.Fatal("non-webhook mode accepted")
+		}
 	})
 	t.Run("short secret", func(t *testing.T) {
-		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, "whsec_too-short", nil, -32602, "secret")
+		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, "whsec_too-short", nil, -32602, "delivery.secret")
 	})
 	t.Run("secret without prefix", func(t *testing.T) {
-		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, base64.StdEncoding.EncodeToString(make([]byte, 32)), nil, -32602, "secret")
-	})
-	t.Run("ttl below the floor", func(t *testing.T) {
-		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &ttlLow, -32602, "ttlSeconds")
-	})
-	t.Run("ttl above the ceiling", func(t *testing.T) {
-		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &ttlHigh, -32602, "ttlSeconds")
+		subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, base64.StdEncoding.EncodeToString(make([]byte, 32)), nil, -32602, "delivery.secret")
 	})
 	t.Run("unknown event type", func(t *testing.T) {
 		subscribeExpectCode(ctx, t, cs, "nope.event", streamID, rs.URL, testWhsec(t), nil, -32023)
@@ -304,13 +386,19 @@ func TestUnsubscribe(t *testing.T) {
 	cs := subscribeClient(ctx, t, ts.URL, token)
 	res := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), nil)
 
+	// The result is an empty Result (spec) — no fields beyond
+	// resultType ride it.
 	params := &UnsubscribeEventsParams{Name: "github.webhook", Arguments: pollArgs(streamID), URL: rs.URL}
 	out, err := mcp.CallCustomMethod[*UnsubscribeEventsParams, *UnsubscribeEventsResult](ctx, cs, eventsMethodUnsubscribe, params)
 	if err != nil {
 		t.Fatalf("unsubscribe: %v", err)
 	}
-	if out.ID != res.ID {
-		t.Fatalf("unsubscribe id = %q, want %q", out.ID, res.ID)
+	if out.ResultType != "complete" {
+		t.Fatalf("unsubscribe result: %+v", out)
+	}
+	blob, _ := json.Marshal(out)
+	if strings.Contains(string(blob), `"id"`) {
+		t.Fatalf("unsubscribe result carries an id field: %s", blob)
 	}
 	if _, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("row survived unsubscribe: %v", err)

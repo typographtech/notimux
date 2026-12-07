@@ -46,30 +46,36 @@ func DecodeSecret(secret string) ([]byte, error) {
 
 // SignHeaders returns the Standard Webhooks delivery headers signing
 // id at when over body: webhook-id, webhook-timestamp, and
-// webhook-signature — "v1," + base64 of HMAC-SHA256 over
-// "id.timestamp.body" under secret.
+// webhook-signature — one "v1,<base64>" field per secret over
+// "id.timestamp.body", space-separated in the Standard Webhooks
+// multi-signature form (a rotation grace signs with both the old and
+// the new secret; the inbound swh adapter accepts multiple v1 fields).
 //
 // The webhook-id is the transport message identity, and MUST NOT be
 // derived from eventId (SEP-3415, confirmed against the conformance
 // suites 2026-12-07): eventId is upstream-controlled — a GitHub
 // delivery GUID or a sender's body-borne ID — so it can never become
 // notimux's message identity. The engine mints a fresh webhook-id per
-// delivery attempt; redelivery dedup is receiver-side, by the eventId
-// every event body carries. Non-event envelopes (verification, gap,
-// terminated) sign with minted ids too — this package never derives.
-func SignHeaders(secret []byte, id string, at time.Time, body []byte) map[string]string {
+// delivered message and reuses it across that message's retries;
+// redelivery dedup is receiver-side, by the eventId every event body
+// carries. Each retry regenerates the timestamp and signature, so
+// retries survive the receiver's freshness window. Non-event envelopes
+// (verification, gap, terminated) sign with minted ids too — this
+// package never derives.
+func SignHeaders(secrets [][]byte, id string, at time.Time, body []byte) map[string]string {
 	ts := strconv.FormatInt(at.Unix(), 10)
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(id))
-	mac.Write([]byte("."))
-	mac.Write([]byte(ts))
-	mac.Write([]byte("."))
-	mac.Write(body)
-	sig := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	signed := id + "." + ts + "."
+	fields := make([]string, 0, len(secrets))
+	for _, secret := range secrets {
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte(signed))
+		mac.Write(body)
+		fields = append(fields, "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+	}
 	return map[string]string{
 		"webhook-id":        id,
 		"webhook-timestamp": ts,
-		"webhook-signature": sig,
+		"webhook-signature": strings.Join(fields, " "),
 	}
 }
 

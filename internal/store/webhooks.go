@@ -30,28 +30,33 @@ const (
 // (owner, url, event_name, arguments) is the subscription identity —
 // re-subscribing it is an idempotent refresh that keeps the id.
 type WebhookSubscription struct {
-	ID             string
-	OwnerAccount   string
-	StreamID       string
-	URL            string
-	EventName      string
-	Arguments      string // canonical JSON — part of the identity key
-	Secret         string // plaintext in memory; sealed at rest
-	Status         string
-	ExpiresAt      time.Time
-	LastDeliveryAt *time.Time
-	LastError      *string // categorical only — never response bytes
-	LastErrorAt    *time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	ID                string
+	OwnerAccount      string
+	StreamID          string
+	URL               string
+	EventName         string
+	Arguments         string // canonical JSON — part of the identity key
+	Secret            string // plaintext in memory; sealed at rest
+	PrevSecret        string // replaced secret, valid until PrevSecretExpires (SEP-3415 rotation grace)
+	PrevSecretExpires *time.Time
+	Status            string
+	ExpiresAt         time.Time
+	LastDeliveryAt    *time.Time
+	LastError         *string // categorical only, the spec's enum — never response bytes
+	LastErrorAt       *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // UpsertWebhookSubscription idempotently creates or refreshes the
 // subscription keyed on (owner, url, event_name, arguments): a conflict
 // keeps the existing row's id, delivery status, and created_at, and
-// takes the caller's secret, status, and expiry. The stored row is read
-// back into sub so the caller sees the surviving identity.
-func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription) error {
+// takes the caller's secret, status, and expiry. When the secret
+// changes, the replaced one moves into prev_secret with a grace
+// window (SEP-3415 rotation: in-flight deliveries verify under
+// either). The stored row is read back into sub so the caller sees the
+// surviving identity.
+func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription, rotationGrace time.Duration) error {
 	stored := sub.Secret
 	if s.gcm != nil {
 		sealed, err := sealConfig(s.gcm, []byte(sub.Secret))
@@ -60,6 +65,7 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 		}
 		stored = sealed
 	}
+	prevExpires := time.Now().Add(rotationGrace)
 	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO webhook_subscriptions
 			(id, owner_account, stream_id, url, event_name, arguments,
@@ -69,9 +75,18 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 			secret     = excluded.secret,
 			status     = excluded.status,
 			expires_at = excluded.expires_at,
-			updated_at = excluded.updated_at`,
+			updated_at = excluded.updated_at,
+			prev_secret = CASE
+				WHEN webhook_subscriptions.secret = excluded.secret
+				THEN webhook_subscriptions.prev_secret
+				ELSE webhook_subscriptions.secret END,
+			prev_secret_expires = CASE
+				WHEN webhook_subscriptions.secret = excluded.secret
+				THEN webhook_subscriptions.prev_secret_expires
+				ELSE ? END`,
 		sub.ID, sub.OwnerAccount, sub.StreamID, sub.URL, sub.EventName, sub.Arguments,
 		stored, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
+		formatTime(prevExpires),
 	); err != nil {
 		return fmt.Errorf("store: upsert webhook subscription: %w", err)
 	}
@@ -220,8 +235,9 @@ func (s *Store) WebhookVerifiedWithin(ctx context.Context, owner, url string, ma
 
 const webhookCols = `
 	SELECT id, owner_account, stream_id, url, event_name, arguments,
-	       secret, status, expires_at, last_delivery_at, last_error,
-	       last_error_at, created_at, updated_at
+	       secret, prev_secret, prev_secret_expires, status, expires_at,
+	       last_delivery_at, last_error, last_error_at, created_at,
+	       updated_at
 	FROM webhook_subscriptions`
 
 func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args ...any) (WebhookSubscription, error) {
@@ -255,35 +271,44 @@ func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, arg
 	return subs, rows.Err()
 }
 
-// unsealWebhookSecret decrypts the stored secret. Rows written before
-// encryption was configured (no prefix) pass through unchanged — the
-// same tolerant legacy path as ingestion configs.
+// unsealWebhookSecret decrypts the stored secrets — the current one and
+// a rotation's previous one (copied verbatim, so it carries the same
+// sealed prefix). Rows written before encryption was configured (no
+// prefix) pass through unchanged — the same tolerant legacy path as
+// ingestion configs.
 func (s *Store) unsealWebhookSecret(sub *WebhookSubscription) error {
-	if s.gcm == nil || !strings.HasPrefix(sub.Secret, encPrefix) {
+	if s.gcm == nil {
 		return nil
 	}
-	plain, err := openConfig(s.gcm, sub.Secret)
-	if err != nil {
-		return fmt.Errorf("store: unseal webhook secret: %w", err)
+	for _, field := range []*string{&sub.Secret, &sub.PrevSecret} {
+		if *field == "" || !strings.HasPrefix(*field, encPrefix) {
+			continue
+		}
+		plain, err := openConfig(s.gcm, *field)
+		if err != nil {
+			return fmt.Errorf("store: unseal webhook secret: %w", err)
+		}
+		*field = string(plain)
 	}
-	sub.Secret = string(plain)
 	return nil
 }
 
 func scanWebhookSubscription(row interface{ Scan(...any) error }) (WebhookSubscription, error) {
 	var sub WebhookSubscription
 	var expiresAt, createdAt, updatedAt string
-	var lastDelivery, lastError, lastErrorAt sql.NullString
+	var prevSecret, prevSecretExpires, lastDelivery, lastError, lastErrorAt sql.NullString
 	if err := row.Scan(
 		&sub.ID, &sub.OwnerAccount, &sub.StreamID, &sub.URL, &sub.EventName, &sub.Arguments,
-		&sub.Secret, &sub.Status, &expiresAt, &lastDelivery, &lastError, &lastErrorAt,
-		&createdAt, &updatedAt,
+		&sub.Secret, &prevSecret, &prevSecretExpires, &sub.Status, &expiresAt,
+		&lastDelivery, &lastError, &lastErrorAt, &createdAt, &updatedAt,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return WebhookSubscription{}, ErrNotFound
 		}
 		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)
 	}
+	sub.PrevSecret = prevSecret.String
+	sub.PrevSecretExpires = nullableTime(prevSecretExpires)
 	var err error
 	if sub.ExpiresAt, err = parseTime(expiresAt); err != nil {
 		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)

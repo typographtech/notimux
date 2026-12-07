@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,7 +71,7 @@ func TestSignHeadersVector(t *testing.T) {
 	id := "evt_fixed"
 	at := time.Unix(1765000000, 0)
 
-	headers := SignHeaders(secret, id, at, body)
+	headers := SignHeaders([][]byte{secret}, id, at, body)
 
 	if headers["webhook-id"] != id {
 		t.Fatalf("webhook-id = %q", headers["webhook-id"])
@@ -108,7 +109,7 @@ func TestSignerSatisfiesInboundSWHVerifier(t *testing.T) {
 			t.Fatalf("mint: %v", err)
 		}
 		h := http.Header{}
-		for k, v := range SignHeaders(secretBytes, id, time.Now(), body) {
+		for k, v := range SignHeaders([][]byte{secretBytes}, id, time.Now(), body) {
 			h.Set(k, v)
 		}
 		d := ingest.Delivery{Header: h, Body: body}
@@ -129,9 +130,34 @@ func TestSignHeadersDistinctIdsDistinctSignatures(t *testing.T) {
 	_, secret := testSecret(t)
 	body := []byte(`{"n":1}`)
 	at := time.Now().Truncate(time.Second)
-	h1 := SignHeaders(secret, "msg_first", at, body)
-	h2 := SignHeaders(secret, "msg_second", at, body)
+	h1 := SignHeaders([][]byte{secret}, "msg_first", at, body)
+	h2 := SignHeaders([][]byte{secret}, "msg_second", at, body)
 	if h1["webhook-signature"] == h2["webhook-signature"] {
 		t.Fatal("distinct webhook-ids produced identical signatures")
+	}
+}
+
+// TestSignHeadersDualSignsRotation: two secrets produce two v1 fields
+// over the same id.timestamp.body — the rotation-grace form (SEP-3415
+// SHOULD), which the inbound SWH verifier accepts field-by-field.
+func TestSignHeadersDualSignsRotation(t *testing.T) {
+	_, current := testSecret(t)
+	_, previous := testSecret(t)
+	body := []byte(`{"eventId":"evt_rot"}`)
+	at := time.Now()
+
+	headers := SignHeaders([][]byte{current, previous}, "msg_rot", at, body)
+	fields := strings.Fields(headers["webhook-signature"])
+	if len(fields) != 2 {
+		t.Fatalf("webhook-signature = %q, want two v1 fields", headers["webhook-signature"])
+	}
+	for _, secret := range [][]byte{current, previous} {
+		mac := hmac.New(sha256.New, secret)
+		mac.Write([]byte("msg_rot." + headers["webhook-timestamp"] + "."))
+		mac.Write(body)
+		want := "v1," + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+		if fields[0] != want && fields[1] != want {
+			t.Fatalf("no signature under one of the rotation secrets: %v", fields)
+		}
 	}
 }
