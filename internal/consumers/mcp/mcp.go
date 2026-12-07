@@ -141,7 +141,11 @@ func New(opts Options) *Server {
 // TestMCPRequiresAuth and TestPrincipalPaths.
 func (s *Server) Handler() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, &mcp.StreamableHTTPOptions{Stateless: true})
-	return auth.Middleware(s.opts.Store, s.opts.Logger)(h)
+	// The routing-header rule answers on the HTTP layer (400 +
+	// HeaderMismatch), which only a wrapper ahead of the SDK can do;
+	// auth stays the outermost concern.
+	guarded := s.routingHeaderGuard(h)
+	return auth.Middleware(s.opts.Store, s.opts.Logger)(guarded)
 }
 
 // principal resolves the calling account. The auth middleware normally

@@ -1,9 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +22,11 @@ import (
 	"github.com/typograph/notimux/internal/streams"
 )
 
-// bearerTransport adds the Authorization header to every request.
+// bearerTransport adds the Authorization header to every request, and
+// faithfully injects the routing header the Final SEP-3415 requires:
+// Mcp-Name = params.name on the four routed events methods (real
+// clients do this; draft-era ones predate the rule — see
+// TestRoutingHeaderGuard for the enforcement side).
 type bearerTransport struct {
 	token string
 	base  http.RoundTripper
@@ -29,6 +35,15 @@ type bearerTransport struct {
 func (t *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+t.token)
+	if r.Body != nil && r.Method == http.MethodPost {
+		if body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20)); err == nil {
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+			if method, name, ok := routingEventName(body); ok && routedEventMethods[method] && name != "" {
+				r.Header.Set(mcpNameHeader, name)
+			}
+		}
+	}
 	return t.base.RoundTrip(r)
 }
 
