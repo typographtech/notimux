@@ -47,7 +47,28 @@ echo "==> latest upstream release: $latest"
 
 echo "==> cherry-picking the delta onto $latest"
 git checkout --quiet -B rebase-check "tags/$latest"
-if ! echo "$delta" | while read -r c; do git cherry-pick --quiet "$c"; done; then
+
+# A commit identity for the cherry-picks: CI runners have none by
+# default ("fatal: empty ident name"), and local machines do — the
+# exact divergence that broke the first CI runs. Env vars, not
+# git config, so nothing is written into the throwaway clone.
+export GIT_AUTHOR_NAME="notimux fork-rebase-check"
+export GIT_AUTHOR_EMAIL="ci@notimux.invalid"
+export GIT_COMMITTER_NAME="notimux fork-rebase-check"
+export GIT_COMMITTER_EMAIL="ci@notimux.invalid"
+
+# Fail fast on the first bad pick: an if-wrapped loop would suppress
+# set -e inside its condition and stumble into the next cherry-pick
+# with a dirty tree, masking the real error.
+pick_failed=0
+while read -r c; do
+	if ! git cherry-pick --quiet "$c"; then
+		pick_failed=1
+		break
+	fi
+done <<<"$delta"
+
+if [ "$pick_failed" -ne 0 ]; then
 	echo "REBASE CONFLICT: the fork delta does not apply cleanly onto $latest"
 	echo "Manual rebase needed — see FORK.md."
 	git cherry-pick --abort 2>/dev/null || true
