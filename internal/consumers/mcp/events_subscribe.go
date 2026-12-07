@@ -172,6 +172,14 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	now := time.Now()
 	// The per-(principal, url) verification cache (spec): a callback
 	// proven live recently spares the re-subscribe the handshake.
+	// Trust assumption (M6 review, recorded): the cache proves endpoint
+	// reachability FOR THE PRINCIPAL, nothing about any subscription's
+	// secret — a compromised or rotated secret on one subscription
+	// does NOT force re-verification of the URL for the principal's
+	// other subscriptions. That is sound because the same client
+	// supplied both the URL and the secret, and every delivery is
+	// signed under the secret the receiver chose for itself — the
+	// handshake's only job is "this URL is live and answers."
 	verified, err := s.opts.Store.WebhookVerifiedWithin(ctx, owner.ID, params.URL, verificationCacheTTL)
 	if err != nil {
 		return nil, errInternal("verification cache unavailable")

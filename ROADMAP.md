@@ -3,10 +3,15 @@
 *The consolidated plan for notimux, a notification muxer for agents (and, by
 design, everyone else).*
 
-> **Status: pre-M1.** This repository is at M0 — scaffolding and this
-> document. Everything below is the agreed architecture and sequence, written
-> against the MCP Events extension's Beta status as of December 2026 (see
-> §13, Risks). Change it deliberately, and change it here first.
+> **Status: M6 complete (2026-12-07).** M0–M6 are implemented, tested,
+> and live-smoked — the core log, MCP stream tools, all four ingest
+> adapters, and all three Events delivery modes (poll, push,
+> webhook-out) against the same content-blind envelope log. Everything
+> below is the implemented architecture, not just the plan; what
+> remains is M7 (conformance, the RSS seam proof, deploy, v0.1.0). It
+> is still written against the MCP Events extension's Beta status as of
+> December 2026 (see §13, Risks). Change it deliberately, and change it
+> here first.
 
 ---
 

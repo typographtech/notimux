@@ -30,6 +30,13 @@ import (
 )
 
 const (
+	// engineTick is a fixed poll — correct and simple, at the cost of
+	// doing work when idle: with many active subscriptions every pass
+	// sweeps the registry and the broker even when nothing is due (M6
+	// review note; the same pre-alpha trade readTick documents in the
+	// push engine). The improvement path, when idle cost matters, is
+	// backlog-aware ticking — visit only subscriptions with pending,
+	// or wake the pass from Append.
 	engineTick      = 500 * time.Millisecond
 	engineBatch     = 16
 	deliveryTimeout = 15 * time.Second
@@ -40,8 +47,14 @@ const (
 	pendingSweepAge = 15 * time.Minute
 )
 
-// maxAttempts pairs with the bus consumer's MaxDeliver (and memtest's
-// MaxDeliver) — the fifth failure abandons the event, explicitly and
+// maxAttempts is the per-event give-up bound — one number living in
+// three coupled places that must move together: here, the bus's
+// queueMaxDeliver, and memtest's MaxDeliver (the twin mirrors the
+// broker). Five attempts at the backoff table below span ≈9 minutes,
+// inside the ROADMAP's 10–15 minute bound; retuning means changing all
+// three, deliberately. Hard-coded for v0.1 (fewer knobs, ROADMAP §9);
+// operational configuration arrives with deploy polish (M7) if anyone
+// asks for it. The fifth failure abandons the event, explicitly and
 // recorded, rather than letting the broker drop it silently.
 const maxAttempts = int64(5)
 
@@ -115,7 +128,11 @@ type deliveryQueue interface {
 
 // StartDeliveryEngine runs the webhook-out engine until ctx is
 // cancelled. No-op when webhook delivery is disabled (Options.Queue
-// nil) — the caller (main) may start it unconditionally.
+// nil) — the caller (main) may start it unconditionally. Shutdown
+// does not drain in-flight deliveries (M6 review note): a pass
+// interrupted mid-batch leaves its dues neither acked nor naked, and
+// the broker's AckWait redelivers them after restart — a hard kill
+// behaves identically, and at-least-once holds either way.
 func (s *Server) StartDeliveryEngine(ctx context.Context) {
 	if s.engine == nil {
 		return

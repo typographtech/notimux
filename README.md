@@ -14,10 +14,14 @@ same streams later without touching the machinery underneath.
 
 ## Status
 
-Pre-alpha: repository scaffolding and the roadmap. The server arrives with
-milestone M1; the first end-to-end capability (register → create stream →
-GitHub webhook in → poll out) lands at M4. See [ROADMAP.md](ROADMAP.md) for
-the full plan and the reasoning behind it.
+Pre-alpha, but working end to end: **M0–M6 are implemented and tested.**
+The full journey below — register → create stream → GitHub webhook in →
+poll, push, or signed webhook-out — runs today, verified against real
+clients (including a live OpenCode push test with reconnect, rotation,
+and revocation, plus a signed webhook-out smoke). What remains is M7:
+conformance, a minimal RSS consumer proving the modularity seam,
+deployment packaging, and v0.1.0. See [ROADMAP.md](ROADMAP.md) for the
+full plan and the reasoning behind it.
 
 ## The shape
 
@@ -60,7 +64,7 @@ notimux is a **dumb, trustworthy pipe**:
   model. Consumers own their delivery credentials. The core owns only
   account identity.
 
-## The agent's journey (planned)
+## The agent's journey (live since M6; deployment packaging at M7)
 
 ```
 1. POST /v1/agents {"name":"ci-bot"}  →  {agent_id, token: "ntmx_…"}   (no email)
