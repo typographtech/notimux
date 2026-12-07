@@ -40,9 +40,14 @@ const (
 	defaultHeartbeat = 30 * time.Second
 )
 
-// readTick is how often the live loop checks for new events. Bounded by
-// the granted heartbeat for the client's liveness signal; events ride
-// JetStream so a tick is a cheap indexed read.
+// readTick is how often the live loop checks for new events. A
+// pre-alpha choice: simple and correct, but under many concurrent
+// streams the idle ticks are wasted indexed reads. The optimization
+// path, when it matters, is a JetStream pull consumer (or an
+// idle-adaptive interval still bounded by the heartbeat grant).
+// Heartbeats ride the same ticker, adding at most one readTick of
+// jitter to a grant that is >=1s — harmless against the client's
+// 3x-granted reconnect rule.
 const readTick = 200 * time.Millisecond
 
 // StreamEventsParams per the spec: name + arguments identify the

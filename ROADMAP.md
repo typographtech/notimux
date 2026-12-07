@@ -471,9 +471,11 @@ ROADMAP.md               this document
 **Agent-guide call-outs (M7 docs, from reviews):** a null cursor starts
 from now, and `maxAgeMs` is ignored on that first poll; `maxAgeMs`
 trades completeness for recency — events older than the floor are
-skipped, and `truncated: true` is the receipt, not an error; `maxEvents`
-defaults to 100 and clamps at 256; the `Mcp-Name` routing-header matrix
-runs with the draft-compat checks.
+skipped, and `truncated: true` is the receipt, not an error — and on
+push streams a tight `maxAgeMs` can cause silent skips after the first
+`truncated` active frame (the cursor advances through discards);
+`maxEvents` defaults to 100 and clamps at 256; the `Mcp-Name`
+routing-header matrix runs with the draft-compat checks.
 
 ---
 
