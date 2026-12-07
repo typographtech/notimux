@@ -495,6 +495,7 @@ internal/auth/           tokens · invite · principal-in-context middleware
 internal/api/            /v1/agents · /v1/tokens · /v1/streams
 deploy/                  Dockerfile · compose.single.yml · compose.full.yml
 docs/manual-tests/       dated manual-test run records (client behavior evidence)
+docs/conformance/        dated conformance-suite run records (scores + failure taxonomy)
 docs/                    self-host guide · agent integration guide · SaaS ops notes
 FORK.md                  go-sdk fork delta, upstream tracking, removal criteria
 ROADMAP.md               this document
