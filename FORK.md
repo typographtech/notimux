@@ -3,9 +3,10 @@
 ## Status
 
 **Live since M5** — `typographtech/go-sdk`, branch `notimux/v1.9.0-notify`
-(one commit over the pinned v1.9.0 tag), tagged `v1.9.0-notimux.0`, wired
-into notimux via the `replace` directive. The sections below are the
-contract the fork must keep satisfying; drift is measured against them.
+(two commits over the pinned v1.9.0 tag: the primitive, then a doc
+pointer to go-sdk#745), tagged `v1.9.0-notimux.1`, wired into notimux
+via the `replace` directive. The sections below are the contract the
+fork must keep satisfying; drift is measured against them.
 
 ## Why (and why so small)
 
@@ -27,11 +28,15 @@ opinions**. Every Events-specific behavior stays in notimux's
 `internal/consumers/mcp`, written against the spec text. The client-visible
 wire bytes are determined by the spec, not by this fork.
 
-## Scope — the whole fork
+## Scope — the delta
 
-One squashed commit on top of a **pinned upstream release tag** (not
-`main`, to minimize rebase churn) — implemented as `mcp/notifycustom.go`
-plus a one-line change to `ServerSession.sendingMethodInfos`:
+A minimal, reviewable delta on top of a **pinned upstream release tag**
+(not `main`, to minimize rebase churn). History is **append-only — no
+force-pushes, ever**: each published change is a new commit and a new
+tag, and notimux's replace directive points at the tag it wants. The
+branch currently carries two commits, implemented as
+`mcp/notifycustom.go` plus a one-line change to
+`ServerSession.sendingMethodInfos`:
 
 1. Notification method-infos for the five `notifications/events/*` methods
    (server-sending map extended; client-side handlers are drops, so an SDK
@@ -53,10 +58,14 @@ deliberately disposable (see ROADMAP §5).
 ## Mechanics
 
 - Fork: `typographtech/go-sdk`, branch `notimux/v1.9.0-notify` off the
-  v1.9.0 release commit, single squashed commit.
-- `go.mod`: `replace github.com/modelcontextprotocol/go-sdk => github.com/typographtech/go-sdk v1.9.0-notimux.0`.
-- A weekly CI job rebases the commit onto new upstream release tags and runs
-  notimux's tests, so drift is a notification, not an incident.
+  v1.9.0 release commit, append-only history (no force-pushes; a new
+  tag per published change).
+- `go.mod`: `replace github.com/modelcontextprotocol/go-sdk => github.com/typographtech/go-sdk v1.9.0-notimux.1`.
+- A weekly CI job (`scripts/fork-rebase-check.sh`, Mondays 07:00 UTC)
+  cherry-picks the fork's full delta onto the latest upstream release
+  tag and runs the fork's tests, so drift is a notification, not an
+  incident. `FORK_BASE_TAG` in the script tracks the base release; bump
+  it with each fork rebase.
 - License: Apache-2.0 upstream — preserve headers, note the delta here.
 
 ## Upstream tracking — passively

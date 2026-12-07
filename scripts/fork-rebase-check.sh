@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# Fork-rebase drift check (FORK.md): cherry-pick notimux's single fork
-# commit onto the latest upstream go-sdk release tag and run the fork's
-# tests. Failures here are the weekly drift signal — a notification, not
-# an incident.
+# Fork-rebase drift check (FORK.md): cherry-pick the fork's full delta
+# onto the latest upstream go-sdk release tag and run the fork's tests.
+# Failures here are the weekly drift signal — a notification, not an
+# incident.
+#
+# The delta is the append-only commit range on the fork branch (no
+# force-pushes, ever — FORK.md), so the whole range is picked, not just
+# the tip: a script that cherry-picked only the last commit would let
+# the primitive rot beneath a green check.
 
 set -euo pipefail
 
 FORK_REPO="${FORK_REPO:-https://github.com/typographtech/go-sdk}"
 FORK_BRANCH="${FORK_BRANCH:-notimux/v1.9.0-notify}"
 UPSTREAM_REPO="${UPSTREAM_REPO:-https://github.com/modelcontextprotocol/go-sdk}"
+# The upstream release tag the fork branch is based on. Bump this when
+# the fork is rebased onto a newer release and retagged.
+FORK_BASE_TAG="${FORK_BASE_TAG:-v1.9.0}"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -21,27 +29,34 @@ echo "==> fetching upstream tags"
 git remote add upstream "$UPSTREAM_REPO"
 git fetch --quiet upstream 'refs/tags/v*:refs/tags/v*' --no-tags
 
-# Our delta: the single commit on the fork branch, excluding the base
-# release commit it was branched from.
-base="$(git rev-list --max-parents=0 HEAD 2>/dev/null || true)"
-fork_commit="$(git log --format=%H --no-merges -1 HEAD)"
-echo "==> fork commit: $fork_commit"
+if ! git rev-parse --quiet --verify "refs/tags/$FORK_BASE_TAG" >/dev/null; then
+	echo "FORK_BASE_TAG $FORK_BASE_TAG not found; update it in scripts/fork-rebase-check.sh after the next fork rebase."
+	exit 1
+fi
+
+delta="$(git rev-list --reverse "refs/tags/$FORK_BASE_TAG..HEAD")"
+count="$(echo "$delta" | wc -l)"
+echo "==> fork delta: $count commit(s) over $FORK_BASE_TAG"
+if [ "$count" -eq 0 ]; then
+	echo "No delta found — FORK_BASE_TAG is wrong or the branch was rebased onto it already."
+	exit 1
+fi
 
 latest="$(git tag -l 'v[0-9]*' | grep -v -- '-' | sort -V | tail -1)"
 echo "==> latest upstream release: $latest"
 
-echo "==> cherry-picking onto $latest"
+echo "==> cherry-picking the delta onto $latest"
 git checkout --quiet -B rebase-check "tags/$latest"
-if ! git cherry-pick --quiet "$fork_commit"; then
-	echo "REBASE CONFLICT: the fork commit does not apply cleanly onto $latest"
+if ! echo "$delta" | while read -r c; do git cherry-pick --quiet "$c"; done; then
+	echo "REBASE CONFLICT: the fork delta does not apply cleanly onto $latest"
 	echo "Manual rebase needed — see FORK.md."
 	git cherry-pick --abort 2>/dev/null || true
 	exit 1
 fi
 
 echo "==> building and testing the fork on $latest"
-go build ./... 
+go build ./...
 go test ./mcp/ -count=1 -run 'TestNotifyCustomNotifications|TestRequestID|TestCustomMethods'
 
-echo "OK: fork applies cleanly onto $latest and its tests pass."
+echo "OK: fork delta ($count commits) applies cleanly onto $latest and its tests pass."
 echo "Next step when convenient: rebase $FORK_BRANCH onto $latest, retag, bump notimux's replace directive."

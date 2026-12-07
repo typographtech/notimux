@@ -36,4 +36,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/modelcontextprotocol/go-sdk => github.com/typographtech/go-sdk v1.9.0-notimux.0
+replace github.com/modelcontextprotocol/go-sdk => github.com/typographtech/go-sdk v1.9.0-notimux.1
