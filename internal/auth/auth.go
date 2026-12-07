@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -102,18 +103,29 @@ func PrincipalFrom(ctx context.Context) (core.Principal, bool) {
 }
 
 // Middleware authenticates Bearer tokens and places the principal in the
-// request context. Unauthenticated requests get a 401.
-func Middleware(resolve Resolver) func(http.Handler) http.Handler {
+// request context. Unauthenticated requests get a 401. Each rejection
+// logs one Warn line — remote address and path only, never credential
+// material (issue #3: silent 401s made "auth failed" and "never
+// arrived" indistinguishable during the OpenCode bring-up). A nil
+// logger disables the line.
+func Middleware(resolve Resolver, logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reject := func(reason string) {
+				if logger != nil {
+					logger.Warn("auth rejected",
+						"addr", r.RemoteAddr, "path", r.URL.Path, "reason", reason)
+				}
+				unauthorized(w)
+			}
 			token, ok := BearerToken(r)
 			if !ok {
-				unauthorized(w)
+				reject("missing bearer token")
 				return
 			}
 			p, err := resolve.AccountByTokenHash(r.Context(), HashToken(token))
 			if err != nil {
-				unauthorized(w)
+				reject("invalid or revoked token")
 				return
 			}
 			next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))

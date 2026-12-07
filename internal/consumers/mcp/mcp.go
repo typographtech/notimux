@@ -89,7 +89,7 @@ func New(opts Options) *Server {
 // TestMCPRequiresAuth and TestPrincipalPaths.
 func (s *Server) Handler() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, &mcp.StreamableHTTPOptions{Stateless: true})
-	return auth.Middleware(s.opts.Store)(h)
+	return auth.Middleware(s.opts.Store, s.opts.Logger)(h)
 }
 
 // principal resolves the calling account. The auth middleware normally

@@ -61,7 +61,7 @@ func (s *Server) Handler() http.Handler {
 
 // auth wraps a handler with the bearer-token middleware.
 func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
-	return auth.Middleware(s.store)(next).ServeHTTP
+	return auth.Middleware(s.store, s.log)(next).ServeHTTP
 }
 
 type registerRequest struct {

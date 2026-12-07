@@ -97,6 +97,13 @@ func serve(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	// A positional argument here is a silent no-op waiting to happen —
+	// `./notimux serve 127.0.0.1:8888` would otherwise bind the default
+	// port without a word (issue #2, found the hard way in the OpenCode
+	// manual test). Fail loudly with a hint.
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unknown argument %q — did you mean --addr?", fs.Arg(0))
+	}
 	cfg.Addr, cfg.BaseURL, cfg.DBPath = *addr, *baseURL, *dbPath
 	cfg.NATSURL, cfg.JSDir, cfg.InviteCode = *natsURL, *jsDir, *invite
 

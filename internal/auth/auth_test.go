@@ -113,7 +113,7 @@ func TestMiddleware(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var wrapped http.Handler = http.HandlerFunc(handler)
-			wrapped = Middleware(tc.res)(wrapped)
+			wrapped = Middleware(tc.res, nil)(wrapped)
 			r := httptest.NewRequest(http.MethodGet, "/", nil)
 			if tc.header != "" {
 				r.Header.Set("Authorization", tc.header)
