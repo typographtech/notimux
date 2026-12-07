@@ -246,7 +246,7 @@ func TestEventsStreamLifecycleOverSSE(t *testing.T) {
 	// live delivery, a heartbeat carrying cursor advancement, revocation
 	// (stream deletion) → terminated, and the graceful final frame.
 	ctx := context.Background()
-	ts, st, log := newTestStack(t, Options{AdvertiseEvents: true})
+	ts, st, log, _ := newTestStack(t, Options{AdvertiseEvents: true})
 	acct, streamID, token := streamWithSource(t, st, "github")
 	client := newPushSSEClient(t, ts.URL+"/mcp", token)
 	client.discover(ctx)
@@ -327,7 +327,7 @@ func TestEventsStreamLifecycleOverSSE(t *testing.T) {
 
 func TestEventsStreamReplayAndTruncation(t *testing.T) {
 	ctx := context.Background()
-	ts, st, log := newTestStack(t, Options{AdvertiseEvents: true})
+	ts, st, log, _ := newTestStack(t, Options{AdvertiseEvents: true})
 	_, streamID, token := streamWithSource(t, st, "github")
 	client := newPushSSEClient(t, ts.URL+"/mcp", token)
 	client.discover(ctx)
@@ -376,7 +376,7 @@ func TestEventsStreamReplayAndTruncation(t *testing.T) {
 
 func TestEventsStreamAuthzErrors(t *testing.T) {
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{AdvertiseEvents: true})
+	ts, st, _, _ := newTestStack(t, Options{AdvertiseEvents: true})
 	_, streamID, token := streamWithSource(t, st, "github")
 	client := newPushSSEClient(t, ts.URL+"/mcp", token)
 	client.discover(ctx)

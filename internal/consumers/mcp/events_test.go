@@ -136,7 +136,7 @@ func pollExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSession, pa
 
 func TestEventsListCatalog(t *testing.T) {
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{})
+	ts, st, _, _ := newTestStack(t, Options{})
 	_, _, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
 
@@ -150,9 +150,8 @@ func TestEventsListCatalog(t *testing.T) {
 	names := map[string]bool{}
 	for _, et := range res.Events {
 		names[et.Name] = true
-		// Only poll and push are served so far; webhook-out (M6) joins
-		// the delivery array later.
-		if len(et.Delivery) != 2 || et.Delivery[0] != "poll" || et.Delivery[1] != "push" {
+		// All three modes served since M6: poll, push, webhook-out.
+		if len(et.Delivery) != 3 || et.Delivery[0] != "poll" || et.Delivery[1] != "push" || et.Delivery[2] != "webhook" {
 			t.Fatalf("%s delivery = %v", et.Name, et.Delivery)
 		}
 		var schema struct {
@@ -175,7 +174,7 @@ func TestEventsListCatalog(t *testing.T) {
 
 func TestEventsPollLifecycle(t *testing.T) {
 	ctx := context.Background()
-	ts, st, log := newTestStack(t, Options{})
+	ts, st, log, _ := newTestStack(t, Options{})
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
 
@@ -238,7 +237,7 @@ func TestEventsPollLifecycle(t *testing.T) {
 
 func TestEventsPollTruncatedByRetention(t *testing.T) {
 	ctx := context.Background()
-	ts, st, log := newTestStack(t, Options{})
+	ts, st, log, _ := newTestStack(t, Options{})
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
 
@@ -262,7 +261,7 @@ func TestEventsPollTruncatedByRetention(t *testing.T) {
 
 func TestEventsPollMaxAgeMs(t *testing.T) {
 	ctx := context.Background()
-	ts, st, log := newTestStack(t, Options{})
+	ts, st, log, _ := newTestStack(t, Options{})
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
 
@@ -294,7 +293,7 @@ func TestEventsPollAuthzTable(t *testing.T) {
 	// Spec-literal error-code table (M4 acceptance): every branch a
 	// poll client can hit, asserting the wire code and typed data.
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{})
+	ts, st, _, _ := newTestStack(t, Options{})
 	_, streamID, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
 

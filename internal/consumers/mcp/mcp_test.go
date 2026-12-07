@@ -34,8 +34,9 @@ func (t *bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 
 // newTestStack spins the full MCP surface over real HTTP: store, service,
 // SDK server behind auth middleware. The returned log is the stack's
-// event log, for seeding envelopes in events tests.
-func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store, *logtest.Mem) {
+// event log, for seeding envelopes in events tests; the returned Server
+// lets webhook tests run the delivery engine.
+func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store, *logtest.Mem, *Server) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db")
@@ -60,11 +61,16 @@ func newTestStack(t *testing.T, opts Options) (*httptest.Server, *store.Store, *
 	if opts.Version == "" {
 		opts.Version = "test"
 	}
+	// Quiet by default: the auth middleware logs rejections through the
+	// server logger, and tests exercise rejection paths on purpose.
+	if opts.Logger == nil {
+		opts.Logger = noopLogger()
+	}
 	srv := New(opts)
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
-	return ts, st, log
+	return ts, st, log, srv
 }
 
 func noopLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
@@ -120,7 +126,7 @@ func callTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]
 
 func TestMCPToolsOverHTTP(t *testing.T) {
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{})
+	ts, st, _, _ := newTestStack(t, Options{})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "ci-bot")
 
 	// All seven tools are listed.
@@ -224,7 +230,7 @@ func TestPrincipalPaths(t *testing.T) {
 	// M2: make it impossible to call tools without a validated principal
 	// — provably, not by assertion.)
 	ctx := context.Background()
-	_, st, _ := newTestStack(t, Options{})
+	_, st, _, _ := newTestStack(t, Options{})
 	acct, err := st.CreateAccount(ctx, "principal-probe")
 	if err != nil {
 		t.Fatalf("account: %v", err)
@@ -264,7 +270,7 @@ func TestPrincipalPaths(t *testing.T) {
 
 func TestMCPRequiresAuth(t *testing.T) {
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{})
+	ts, st, _, _ := newTestStack(t, Options{})
 	acct, err := st.CreateAccount(ctx, "ghost")
 	if err != nil {
 		t.Fatalf("account: %v", err)
@@ -298,7 +304,7 @@ func TestEventsAdvertisementOff(t *testing.T) {
 	// events/list + events/poll in M4 (ROADMAP §6). Tools-only is honest
 	// capability reporting.
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{})
+	ts, st, _, _ := newTestStack(t, Options{})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
 
 	res, err := cs.ListTools(ctx, nil)
@@ -319,7 +325,7 @@ func TestEventsAdvertisementOn(t *testing.T) {
 	// The M4 flip, proven now: with AdvertiseEvents, the Final-form
 	// extension key and the draft-era top-level key both appear.
 	ctx := context.Background()
-	ts, st, _ := newTestStack(t, Options{AdvertiseEvents: true})
+	ts, st, _, _ := newTestStack(t, Options{AdvertiseEvents: true})
 	cs, _ := registerAndConnect(ctx, t, ts, st, "caps")
 
 	init := cs.InitializeResult()

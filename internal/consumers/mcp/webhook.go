@@ -1,0 +1,360 @@
+// The webhook-out delivery engine (M6): one pass per tick over active
+// subscriptions — fetch due envelopes from each subscription's queue,
+// POST each occurrence Standard-Webhooks-signed to the callback, Ack on
+// 2xx, Nak-with-backoff on failure, Ack-on-give-up at the attempt
+// bound. The queue (the broker) owns retry state; the engine owns
+// classification and the wire shapes.
+//
+// Revocation is detected the same way push detects it — the
+// delivery-time ownership re-check — and ends the subscription with a
+// signed `terminated` envelope, the mirror of push's
+// notifications/events/terminated (verified live in the M5 manual
+// test's revocation pass). Expired grants and crash-leftover pending
+// rows are swept by the same pass (ROADMAP.md §4: the one sweeper M6
+// adds).
+package mcp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+
+	"github.com/typograph/notimux/internal/delivery"
+	"github.com/typograph/notimux/internal/store"
+)
+
+const (
+	engineTick      = 500 * time.Millisecond
+	engineBatch     = 16
+	deliveryTimeout = 15 * time.Second
+
+	// pendingSweepAge bounds how long a pending row can outlive its
+	// handshake: the handshake itself takes seconds, so anything older
+	// is a crashed subscribe.
+	pendingSweepAge = 15 * time.Minute
+)
+
+// maxAttempts pairs with the bus consumer's MaxDeliver (and memtest's
+// MaxDeliver) — the fifth failure abandons the event, explicitly and
+// recorded, rather than letting the broker drop it silently.
+const maxAttempts = int64(5)
+
+// retryBackoff returns the redelivery delay after the given failed
+// attempt (1-based). Retries at +10s, +1m, +3m, +5m span ≈9 minutes —
+// inside the ROADMAP's 10–15 minute bound, and every retry rides the
+// broker's timer (NakWithDelay), never an engine-side queue.
+func retryBackoff(attempt int64) time.Duration {
+	switch attempt {
+	case 1:
+		return 10 * time.Second
+	case 2:
+		return time.Minute
+	case 3:
+		return 3 * time.Minute
+	default:
+		return 5 * time.Minute
+	}
+}
+
+// webhookOccurrence is the poll occurrence plus the cursor — the wire
+// shape of a webhook delivery body. Clients MUST NOT depend on
+// receiving gap/terminated envelopes (the spec's frame rules), but
+// event bodies carry the same resume cursor poll and push do.
+type webhookOccurrence struct {
+	EventOccurrence
+	Cursor string `json:"cursor"`
+}
+
+// gapEnvelope reports positions the receiver will never see (retention
+// eviction or abandoned deliveries). Shape pinned at M7 conformance.
+type gapEnvelope struct {
+	Type   string `json:"type"`
+	Cursor string `json:"cursor"`
+}
+
+// terminatedEnvelope reports revoked access — same cascade the M5
+// manual test observed client-side (automation paused, Forbidden).
+type terminatedEnvelope struct {
+	Type  string        `json:"type"`
+	Error jsonrpc.Error `json:"error"`
+}
+
+// webhookEngine drives deliveries for the subscriptions in the store.
+type webhookEngine struct {
+	s      *Server
+	queue  deliveryQueue
+	client *http.Client
+	retry  func(int64) time.Duration
+	tick   time.Duration
+
+	// lastSeq carries the highest position handed toward this
+	// subscription's receiver this process. Gap detection: a due
+	// position beyond lastSeq+1 means positions in between will never
+	// arrive. Seeded from the queue's watermark (the ack floor) each
+	// pass when unknown; advisory only — after a restart with holes
+	// still in flight, a redundant gap envelope is harmless, a missing
+	// one is not (the spec prices at-least-once, receivers own their
+	// cursors).
+	lastSeq map[string]int64
+}
+
+// deliveryQueue is the seam type the engine consumes; it is
+// delivery.Queue in production and memtest.Mem in tests. Indirection
+// keeps this file's tests honest about what the engine calls.
+type deliveryQueue interface {
+	Fetch(ctx context.Context, streamID, subID string, max int) ([]delivery.Due, error)
+	Watermark(ctx context.Context, streamID, subID string) (int64, error)
+	Remove(ctx context.Context, streamID, subID string) error
+}
+
+// StartDeliveryEngine runs the webhook-out engine until ctx is
+// cancelled. No-op when webhook delivery is disabled (Options.Queue
+// nil) — the caller (main) may start it unconditionally.
+func (s *Server) StartDeliveryEngine(ctx context.Context) {
+	if s.engine == nil {
+		return
+	}
+	go s.engine.run(ctx)
+}
+
+func (e *webhookEngine) run(ctx context.Context) {
+	e.pass(ctx) // deliver any pre-existing backlog immediately
+	ticker := time.NewTicker(e.tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.pass(ctx)
+		}
+	}
+}
+
+// pass sweeps crash leftovers, expires grants, and delivers what is
+// due for every active subscription.
+func (e *webhookEngine) pass(ctx context.Context) {
+	now := time.Now()
+
+	// Crash leftovers: a pending row older than the handshake window
+	// never had a queue provisioned (provisioning follows
+	// verification), so deleting the row is the whole cleanup.
+	if stale, err := e.s.opts.Store.ListStalePendingWebhookSubscriptions(ctx, now.Add(-pendingSweepAge)); err == nil {
+		for _, sub := range stale {
+			_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
+			e.s.opts.Logger.Warn("swept crashed webhook verification", "subscription_id", sub.ID)
+		}
+	}
+
+	subs, err := e.s.opts.Store.ListWebhookSubscriptions(ctx)
+	if err != nil {
+		e.s.opts.Logger.Warn("webhook engine pass failed", "error", err.Error())
+		return
+	}
+	for _, sub := range subs {
+		if ctx.Err() != nil {
+			return
+		}
+		// Expired grant: teardown, no farewell — expiry is the grant's
+		// own clock, not revocation (the spec's terminated is for
+		// access loss).
+		if !sub.ExpiresAt.After(now) {
+			e.teardown(ctx, sub)
+			e.s.opts.Logger.Info("webhook subscription expired", "subscription_id", sub.ID, "stream_id", sub.StreamID)
+			continue
+		}
+		// Delivery-time authorization — the same bar poll and push
+		// re-check. A missing or foreign stream reads identically, and
+		// ends the subscription with the signed terminated envelope.
+		st, err := e.s.opts.Store.GetStream(ctx, sub.StreamID)
+		if err != nil || st.OwnerAccount != sub.OwnerAccount {
+			e.terminate(ctx, sub)
+			continue
+		}
+		e.deliver(ctx, sub)
+	}
+}
+
+// deliver runs one batch for one subscription.
+func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscription) {
+	dues, err := e.queue.Fetch(ctx, sub.StreamID, sub.ID, engineBatch)
+	if err != nil || len(dues) == 0 {
+		return
+	}
+
+	secret, err := delivery.DecodeSecret(sub.Secret)
+	if err != nil {
+		// Subscribe validated the secret; an undecodable stored secret
+		// means the row predates a change and can never deliver —
+		// teardown rather than retry forever.
+		e.s.opts.Logger.Error("webhook subscription has an undecodable secret", "subscription_id", sub.ID)
+		e.teardown(ctx, sub)
+		return
+	}
+
+	// Gap detection seeds from the watermark (the ack floor) when this
+	// process has not yet delivered on this subscription.
+	seen, known := e.lastSeq[sub.ID]
+	if !known {
+		seen = -1
+		if wm, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID); err == nil {
+			seen = wm
+		}
+	}
+
+	for _, due := range dues {
+		if ctx.Err() != nil {
+			return
+		}
+		// A forward jump means positions in between will never arrive
+		// (eviction or abandonment). One advisory envelope before the
+		// event, best-effort: its failure changes nothing about the
+		// event's own attempt.
+		if due.Seq() > seen+1 {
+			e.postEnvelope(ctx, sub, secret, &gapEnvelope{
+				Type:   "gap",
+				Cursor: encodePollCursor(sub.StreamID, due.Seq()-1),
+			})
+		}
+		if due.Seq() > seen {
+			seen = due.Seq()
+		}
+
+		body, merr := json.Marshal(webhookOccurrence{
+			EventOccurrence: occurrence(sub.EventName, due.Envelope()),
+			Cursor:          encodePollCursor(sub.StreamID, due.Seq()),
+		})
+		if merr != nil {
+			// Unmarshalable occurrence cannot ever deliver: abandon.
+			_ = due.Ack(ctx)
+			continue
+		}
+
+		e.attempt(ctx, sub, secret, due, body)
+	}
+	e.lastSeq[sub.ID] = seen
+}
+
+// attempt POSTs one delivery body and finishes the due by result
+// class: Ack on 2xx, Ack on non-retryable (410/413 — the receiver
+// said never, not not-now), Nak-with-backoff on retryable failure, Ack
+// with a recorded error once the attempt bound is exhausted.
+func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscription, secret []byte, due delivery.Due, body []byte) {
+	now := time.Now()
+	pctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+	defer cancel()
+
+	resp, err := e.post(pctx, sub, secret, due.Envelope().EventID, body)
+	if err == nil {
+		defer resp.Body.Close()
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	}
+
+	if err == nil && resp.StatusCode/100 == 2 {
+		_ = due.Ack(ctx)
+		_ = e.s.opts.Store.MarkWebhookDelivered(ctx, sub.ID, now)
+		return
+	}
+	if err == nil && (resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusRequestEntityTooLarge) {
+		// Non-retryable: consumed, categorically recorded.
+		_ = due.Ack(ctx)
+		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, statusCategory(resp.StatusCode), now)
+		return
+	}
+
+	// Retryable: endpoint error or unreachable. At the bound, abandon
+	// explicitly — the recorded "delivery failed" is the only receipt.
+	if due.Attempts() >= maxAttempts {
+		_ = due.Ack(ctx)
+		_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, "delivery failed", now)
+		return
+	}
+	_ = due.Nak(ctx, e.retry(due.Attempts()))
+	category := "callback unreachable"
+	if err == nil {
+		category = statusCategory(resp.StatusCode)
+	}
+	_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, category, now)
+}
+
+// statusCategory is the categorical form of an HTTP answer — status
+// classes only, never response bytes.
+func statusCategory(code int) string {
+	switch {
+	case code == http.StatusGone:
+		return "callback gone"
+	case code == http.StatusRequestEntityTooLarge:
+		return "payload too large"
+	case code/100 == 4:
+		return "callback error"
+	default:
+		return "callback error (5xx)"
+	}
+}
+
+// terminate revokes a subscription: one best-effort signed terminated
+// envelope, then teardown. The receiver is told access is gone even
+// though it cannot resubscribe through this grant again.
+func (e *webhookEngine) terminate(ctx context.Context, sub store.WebhookSubscription) {
+	if secret, err := delivery.DecodeSecret(sub.Secret); err == nil {
+		e.postEnvelope(ctx, sub, secret, &terminatedEnvelope{
+			Type: "terminated",
+			Error: jsonrpc.Error{
+				Code:    codeForbidden,
+				Message: "Forbidden",
+				Data:    rawJSON(map[string]string{"reason": "access revoked"}),
+			},
+		})
+	}
+	e.teardown(ctx, sub)
+	e.s.opts.Logger.Info("webhook subscription terminated", "subscription_id", sub.ID, "stream_id", sub.StreamID)
+}
+
+// teardown removes the row and the queue state, row first — the order
+// that cannot strand a delivering consumer against a deleted row.
+func (e *webhookEngine) teardown(ctx context.Context, sub store.WebhookSubscription) {
+	_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
+	_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
+	delete(e.lastSeq, sub.ID)
+}
+
+// postEnvelope sends a non-event envelope (gap, terminated) — minted
+// id, best-effort, never retried.
+func (e *webhookEngine) postEnvelope(ctx context.Context, sub store.WebhookSubscription, secret []byte, env any) {
+	body, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	id, err := delivery.MintID("ntx_", 16)
+	if err != nil {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, deliveryTimeout)
+	defer cancel()
+	resp, err := e.post(pctx, sub, secret, id, body)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+}
+
+// post sends one signed body. Callers own response hygiene.
+func (e *webhookEngine) post(ctx context.Context, sub store.WebhookSubscription, secret []byte, id string, body []byte) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sub.URL, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// The subscription id on every POST — the receiver's routing key.
+	req.Header.Set("X-MCP-Subscription-Id", sub.ID)
+	for k, v := range delivery.SignHeaders(secret, id, time.Now(), body) {
+		req.Header.Set(k, v)
+	}
+	return e.client.Do(req)
+}

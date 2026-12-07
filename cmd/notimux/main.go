@@ -183,17 +183,21 @@ func serve(args []string) error {
 		Logger:       log,
 	})
 
-	// The Events extension is now live: poll answered since M4, so the
-	// advertisement (Final-form key + draft-era top-level shim, ROADMAP
-	// §6) is on. Push lands in M5, webhook-out in M6.
+	// The Events extension is live in all three modes: poll (M4), push
+	// (M5), and webhook-out (M6) — the bus IS the delivery queue
+	// (JetStream durable pull consumers, ROADMAP §4 seam note).
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
 		Streams:         svc,
 		Store:           st,
 		Log:             b,
+		Queue:           b,
 		Version:         version,
 		Logger:          log,
 		AdvertiseEvents: true,
 	})
+	// The webhook-out engine runs until shutdown: bounded in-process
+	// goroutine, stopped by the signal context with the server.
+	mcpSrv.StartDeliveryEngine(ctx)
 
 	apiHandler := api.New(cfg, st, svc, log).Handler()
 	root := http.NewServeMux()

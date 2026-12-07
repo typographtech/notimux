@@ -180,6 +180,17 @@ The Log API is a deliberate seam: a Postgres-backed log implementation could
 replace JetStream later — to simplify self-host, or if NATS operations ever
 prove burdensome — without changes to ingest or consumers.
 
+**The delivery seam (M6, decided 2026-12-07).** Webhook-out needs
+consumer-management primitives the Log API deliberately omits. Rather than
+widen `core.Log`, the consumer side owns a second small interface —
+`internal/delivery.Queue` (`Ensure` / `Fetch` / `Watermark` / `Remove`, per
+subscription) — implemented by the bus over JetStream durable pull consumers
+and by an in-memory twin for tests (`internal/delivery/memtest`). The core
+stays pure; only the MCP consumer imports the Queue; the bus satisfies the
+interface structurally, so the spine never learns deliveries exist. An
+existing consumer is never re-pointed: its pending set and ack floor are the
+truth, and the start position applies only at creation.
+
 **Retention (explicit).** Limits-based and hard: JetStream evicts
 oldest-first at each ceiling, `OldestSeq` advances with it, and consumers
 read the advance as `truncated`. Defaults: 7 days / 256 MiB per stream
@@ -280,6 +291,11 @@ reference for ambiguous corners.
   the Final form via `AddExtension`, the draft-era top-level `events` key via
   `ServerCapabilities.Experimental` (no fork needed) — and conformance (M7)
   includes a draft-compat matrix against them.
+- **Deferred with the M6 build (both spec-optional, decided
+  2026-12-07):** suspension-after-sustained-failure (a spec MAY) and the
+  `notifications/events/error` push notification. `deliveryStatus.lastError`
+  is the conformant visible surface for both; the deferral is recorded here
+  per the decisions-first rule.
 
 ---
 
@@ -441,7 +457,8 @@ internal/consumers/mcp/  events engine + stream tools (go-sdk + fork)
 internal/consumers/rss/  (M7) minimal feed — the seam proof
 internal/streams/        stream-management service (the one implementation behind MCP tools and /v1/streams)
 internal/lifecycle/      orphan-stream sweeper (delete crash windows)
-internal/bus/            JetStream implementation of core's Log (embedded/external)
+internal/bus/            JetStream implementation of core's Log (embedded/external) · delivery.Queue (durable pull consumers)
+internal/delivery/       webhook-out transport: the Queue seam (bus + memory twins) · SSRF guard · Standard Webhooks signing · verification handshake
 internal/store/          SQL (sqlite/PG) + embedded migrations
 internal/auth/           tokens · invite · principal-in-context middleware
 internal/api/            /v1/agents · /v1/tokens · /v1/streams

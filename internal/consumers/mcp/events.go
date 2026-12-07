@@ -159,7 +159,7 @@ func catalogInfo() []EventTypeInfo {
 		types = append(types, EventTypeInfo{
 			Name:        et.Name,
 			Description: et.Description,
-			Delivery:    []string{"poll", "push"}, // webhook-out joins in M6
+			Delivery:    []string{"poll", "push", "webhook"}, // webhook-out: M6
 			InputSchema: mustJSON(map[string]any{
 				"type": "object",
 				"properties": map[string]any{

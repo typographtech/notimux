@@ -9,6 +9,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/typograph/notimux/internal/auth"
 	"github.com/typograph/notimux/internal/core"
+	"github.com/typograph/notimux/internal/delivery"
 	"github.com/typograph/notimux/internal/store"
 	"github.com/typograph/notimux/internal/streams"
 )
@@ -46,12 +48,37 @@ type Options struct {
 	// methods are served regardless; the flag controls discovery, and
 	// stays off until at least one delivery mode answers (poll, M4).
 	AdvertiseEvents bool
+
+	// Queue is the delivery seam for webhook-out (ROADMAP.md §4): the
+	// bus (JetStream durable pull consumers) in production, a memtest
+	// twin in tests. Nil disables the webhook-out methods — a server
+	// without a queue answers -32601 rather than pretending to deliver.
+	Queue delivery.Queue
+
+	// WebhookAllowPrivate relaxes the SSRF guard for tests (localhost
+	// receivers). Never set in production; no env knob exists to
+	// loosen a running server.
+	WebhookAllowPrivate bool
+
+	// WebhookTLS overrides callback certificate verification (tests
+	// point the guard at httptest's self-signed servers).
+	WebhookTLS *tls.Config
+
+	// DeliveryTick / DeliveryRetryBackoff tune the webhook engine's
+	// cadence and retry schedule; zero/nil means the defaults
+	// (webhook.go). Test knobs.
+	DeliveryTick         time.Duration
+	DeliveryRetryBackoff func(attempt int64) time.Duration
 }
 
 // Server is notimux's MCP server.
 type Server struct {
-	opts Options
-	sdk  *mcp.Server
+	opts   Options
+	sdk    *mcp.Server
+	engine *webhookEngine
+	// deliveryClient is the SSRF-guarded client for the verification
+	// handshake; the engine keeps its own (delivery-timeout) twin.
+	deliveryClient *http.Client
 }
 
 // New builds the MCP server and registers the stream tools.
@@ -75,6 +102,30 @@ func New(opts Options) *Server {
 	s.registerTools()
 	s.registerEvents()
 	s.registerEventsStream()
+	if opts.Queue != nil {
+		// Webhook-out (M6): the guarded callback client, the engine,
+		// and the events/subscribe surface arrive together — a server
+		// that advertises nothing it cannot serve.
+		guard := delivery.GuardConfig{AllowPrivate: opts.WebhookAllowPrivate, TLS: opts.WebhookTLS}
+		s.deliveryClient = guard.Client(verificationTimeout)
+		retry := opts.DeliveryRetryBackoff
+		if retry == nil {
+			retry = retryBackoff
+		}
+		tick := opts.DeliveryTick
+		if tick <= 0 {
+			tick = engineTick
+		}
+		s.engine = &webhookEngine{
+			s:       s,
+			queue:   opts.Queue,
+			client:  guard.Client(deliveryTimeout),
+			retry:   retry,
+			tick:    tick,
+			lastSeq: make(map[string]int64),
+		}
+		s.registerEventsSubscribe()
+	}
 	return s
 }
 

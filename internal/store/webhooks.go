@@ -1,0 +1,316 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// MCP webhook-out subscriptions and the verification cache — consumer-
+// owned state behind the store layer like every other SQL table
+// (ROADMAP.md §3 invariant 3, §6, migration 0004). Per-subscription
+// whsec_ secrets are sealed at rest exactly like ingestion configs
+// (ROADMAP.md §8): signing needs the bytes, so encryption, never
+// hashing. Delivery position lives in the broker, never here — one
+// owner per fact.
+
+// Subscription lifecycle states. Verification runs inside the
+// events/subscribe call: a row is pending only while the handshake is
+// in flight; anything pending longer than the handshake window is a
+// crash leftover, swept by the engine pass.
+const (
+	WebhookSubPending = "pending"
+	WebhookSubActive  = "active"
+)
+
+// WebhookSubscription is one webhook-out grant: the key
+// (owner, url, event_name, arguments) is the subscription identity —
+// re-subscribing it is an idempotent refresh that keeps the id.
+type WebhookSubscription struct {
+	ID             string
+	OwnerAccount   string
+	StreamID       string
+	URL            string
+	EventName      string
+	Arguments      string // canonical JSON — part of the identity key
+	Secret         string // plaintext in memory; sealed at rest
+	Status         string
+	ExpiresAt      time.Time
+	LastDeliveryAt *time.Time
+	LastError      *string // categorical only — never response bytes
+	LastErrorAt    *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// UpsertWebhookSubscription idempotently creates or refreshes the
+// subscription keyed on (owner, url, event_name, arguments): a conflict
+// keeps the existing row's id, delivery status, and created_at, and
+// takes the caller's secret, status, and expiry. The stored row is read
+// back into sub so the caller sees the surviving identity.
+func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubscription) error {
+	stored := sub.Secret
+	if s.gcm != nil {
+		sealed, err := sealConfig(s.gcm, []byte(sub.Secret))
+		if err != nil {
+			return fmt.Errorf("store: seal webhook secret: %w", err)
+		}
+		stored = sealed
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO webhook_subscriptions
+			(id, owner_account, stream_id, url, event_name, arguments,
+			 secret, status, expires_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(owner_account, url, event_name, arguments) DO UPDATE SET
+			secret     = excluded.secret,
+			status     = excluded.status,
+			expires_at = excluded.expires_at,
+			updated_at = excluded.updated_at`,
+		sub.ID, sub.OwnerAccount, sub.StreamID, sub.URL, sub.EventName, sub.Arguments,
+		stored, sub.Status, formatTime(sub.ExpiresAt), formatTime(sub.CreatedAt), formatTime(sub.UpdatedAt),
+	); err != nil {
+		return fmt.Errorf("store: upsert webhook subscription: %w", err)
+	}
+	row, err := s.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
+	if err != nil {
+		return err
+	}
+	*sub = row
+	return nil
+}
+
+// GetWebhookSubscription fetches a subscription by id.
+func (s *Store) GetWebhookSubscription(ctx context.Context, id string) (WebhookSubscription, error) {
+	return s.queryWebhookSubscription(ctx, webhookCols+` WHERE id = ?`, id)
+}
+
+// GetWebhookSubscriptionByKey resolves the subscription identity key.
+func (s *Store) GetWebhookSubscriptionByKey(ctx context.Context, owner, url, eventName, arguments string) (WebhookSubscription, error) {
+	return s.queryWebhookSubscription(ctx, webhookCols+`
+		WHERE owner_account = ? AND url = ? AND event_name = ? AND arguments = ?`,
+		owner, url, eventName, arguments,
+	)
+}
+
+// ListWebhookSubscriptions returns every non-pending subscription — the
+// engine pass splits active from expired and sweeps the difference.
+func (s *Store) ListWebhookSubscriptions(ctx context.Context) ([]WebhookSubscription, error) {
+	return s.queryWebhookSubscriptions(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
+}
+
+// ListStalePendingWebhookSubscriptions returns pending rows created
+// before cutoff — crash leftovers from interrupted verification
+// handshakes. The handshake takes seconds; nothing pending is real.
+func (s *Store) ListStalePendingWebhookSubscriptions(ctx context.Context, cutoff time.Time) ([]WebhookSubscription, error) {
+	return s.queryWebhookSubscriptions(ctx, webhookCols+`
+		WHERE status = ? AND created_at < ?`, WebhookSubPending, formatTime(cutoff))
+}
+
+// SetWebhookSubscriptionStatus flips pending → active after a
+// successful verification handshake.
+func (s *Store) SetWebhookSubscriptionStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE webhook_subscriptions SET status = ?, updated_at = ? WHERE id = ?`,
+		status, formatTime(time.Now()), id,
+	)
+	if err != nil {
+		return fmt.Errorf("store: set subscription status: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// MarkWebhookDelivered records a successful delivery, clearing the last
+// error — a working delivery is the absence of status.
+func (s *Store) MarkWebhookDelivered(ctx context.Context, id string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_subscriptions
+		SET last_delivery_at = ?, last_error = NULL, last_error_at = NULL
+		WHERE id = ?`, formatTime(at), id,
+	)
+	if err != nil {
+		return fmt.Errorf("store: mark webhook delivered: %w", err)
+	}
+	return nil
+}
+
+// MarkWebhookError records a categorical delivery error (never response
+// bytes — no oracle; ROADMAP.md §6).
+func (s *Store) MarkWebhookError(ctx context.Context, id, category string, at time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE webhook_subscriptions
+		SET last_error = ?, last_error_at = ? WHERE id = ?`,
+		category, formatTime(at), id,
+	)
+	if err != nil {
+		return fmt.Errorf("store: mark webhook error: %w", err)
+	}
+	return nil
+}
+
+// DeleteWebhookSubscription removes a subscription by id.
+func (s *Store) DeleteWebhookSubscription(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM webhook_subscriptions WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("store: delete webhook subscription: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// DeleteWebhookSubscriptionByKey resolves the identity key and removes
+// it, returning the deleted row — the engine needs its stream and id
+// for queue teardown. ErrNotFound when no subscription matches.
+func (s *Store) DeleteWebhookSubscriptionByKey(ctx context.Context, owner, url, eventName, arguments string) (WebhookSubscription, error) {
+	sub, err := s.GetWebhookSubscriptionByKey(ctx, owner, url, eventName, arguments)
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	if err := s.DeleteWebhookSubscription(ctx, sub.ID); err != nil {
+		return WebhookSubscription{}, err
+	}
+	return sub, nil
+}
+
+// MarkWebhookVerified records that owner proved control of url at.
+func (s *Store) MarkWebhookVerified(ctx context.Context, owner, url string, at time.Time) error {
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO webhook_verifications (owner_account, url, verified_at) VALUES (?, ?, ?)
+		ON CONFLICT(owner_account, url) DO UPDATE SET verified_at = excluded.verified_at`,
+		owner, url, formatTime(at),
+	); err != nil {
+		return fmt.Errorf("store: mark webhook verified: %w", err)
+	}
+	return nil
+}
+
+// WebhookVerifiedWithin reports whether owner's url was verified within
+// maxAge — the per-(principal, url) cache that spares re-subscribes the
+// handshake (spec, webhook mode).
+func (s *Store) WebhookVerifiedWithin(ctx context.Context, owner, url string, maxAge time.Duration) (bool, error) {
+	var verifiedAt string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT verified_at FROM webhook_verifications WHERE owner_account = ? AND url = ?`,
+		owner, url,
+	).Scan(&verifiedAt)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("store: webhook verification cache: %w", err)
+	}
+	at, err := parseTime(verifiedAt)
+	if err != nil {
+		return false, fmt.Errorf("store: webhook verification cache: %w", err)
+	}
+	return time.Since(at) <= maxAge, nil
+}
+
+const webhookCols = `
+	SELECT id, owner_account, stream_id, url, event_name, arguments,
+	       secret, status, expires_at, last_delivery_at, last_error,
+	       last_error_at, created_at, updated_at
+	FROM webhook_subscriptions`
+
+func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args ...any) (WebhookSubscription, error) {
+	sub, err := scanWebhookSubscription(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	if err := s.unsealWebhookSecret(&sub); err != nil {
+		return WebhookSubscription{}, err
+	}
+	return sub, nil
+}
+
+func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, args ...any) ([]WebhookSubscription, error) {
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("store: query webhook subscriptions: %w", err)
+	}
+	defer rows.Close()
+	var subs []WebhookSubscription
+	for rows.Next() {
+		sub, err := scanWebhookSubscription(rows)
+		if err != nil {
+			return nil, err
+		}
+		if err := s.unsealWebhookSecret(&sub); err != nil {
+			return nil, err
+		}
+		subs = append(subs, sub)
+	}
+	return subs, rows.Err()
+}
+
+// unsealWebhookSecret decrypts the stored secret. Rows written before
+// encryption was configured (no prefix) pass through unchanged — the
+// same tolerant legacy path as ingestion configs.
+func (s *Store) unsealWebhookSecret(sub *WebhookSubscription) error {
+	if s.gcm == nil || !strings.HasPrefix(sub.Secret, encPrefix) {
+		return nil
+	}
+	plain, err := openConfig(s.gcm, sub.Secret)
+	if err != nil {
+		return fmt.Errorf("store: unseal webhook secret: %w", err)
+	}
+	sub.Secret = string(plain)
+	return nil
+}
+
+func scanWebhookSubscription(row interface{ Scan(...any) error }) (WebhookSubscription, error) {
+	var sub WebhookSubscription
+	var expiresAt, createdAt, updatedAt string
+	var lastDelivery, lastError, lastErrorAt sql.NullString
+	if err := row.Scan(
+		&sub.ID, &sub.OwnerAccount, &sub.StreamID, &sub.URL, &sub.EventName, &sub.Arguments,
+		&sub.Secret, &sub.Status, &expiresAt, &lastDelivery, &lastError, &lastErrorAt,
+		&createdAt, &updatedAt,
+	); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return WebhookSubscription{}, ErrNotFound
+		}
+		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)
+	}
+	var err error
+	if sub.ExpiresAt, err = parseTime(expiresAt); err != nil {
+		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)
+	}
+	if sub.CreatedAt, err = parseTime(createdAt); err != nil {
+		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)
+	}
+	if sub.UpdatedAt, err = parseTime(updatedAt); err != nil {
+		return WebhookSubscription{}, fmt.Errorf("store: scan webhook subscription: %w", err)
+	}
+	sub.LastDeliveryAt = nullableTime(lastDelivery)
+	sub.LastError = nullableString(lastError)
+	sub.LastErrorAt = nullableTime(lastErrorAt)
+	return sub, nil
+}
+
+func nullableString(ns sql.NullString) *string {
+	if !ns.Valid {
+		return nil
+	}
+	v := ns.String
+	return &v
+}
+
+func nullableTime(ns sql.NullString) *time.Time {
+	if !ns.Valid {
+		return nil
+	}
+	t, err := parseTime(ns.String)
+	if err != nil {
+		return nil
+	}
+	return &t
+}
