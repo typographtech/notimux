@@ -446,6 +446,7 @@ internal/store/          SQL (sqlite/PG) + embedded migrations
 internal/auth/           tokens · invite · principal-in-context middleware
 internal/api/            /v1/agents · /v1/tokens · /v1/streams
 deploy/                  Dockerfile · compose.single.yml · compose.full.yml
+docs/manual-tests/       dated manual-test run records (client behavior evidence)
 docs/                    self-host guide · agent integration guide · SaaS ops notes
 FORK.md                  go-sdk fork delta, upstream tracking, removal criteria
 ROADMAP.md               this document
@@ -468,14 +469,25 @@ ROADMAP.md               this document
 
 **Ongoing from M5:** weekly fork-rebase CI job.
 
-**Agent-guide call-outs (M7 docs, from reviews):** a null cursor starts
-from now, and `maxAgeMs` is ignored on that first poll; `maxAgeMs`
-trades completeness for recency — events older than the floor are
-skipped, and `truncated: true` is the receipt, not an error — and on
-push streams a tight `maxAgeMs` can cause silent skips after the first
-`truncated` active frame (the cursor advances through discards);
-`maxEvents` defaults to 100 and clamps at 256; the `Mcp-Name`
-routing-header matrix runs with the draft-compat checks.
+**Agent-guide call-outs (M7 docs, from reviews and the OpenCode manual
+test, 2026-12-07):** a null cursor starts from now, and `maxAgeMs` is
+ignored on that first poll; `maxAgeMs` trades completeness for recency —
+events older than the floor are skipped, and `truncated: true` is the
+receipt, not an error — and on push streams a tight `maxAgeMs` can
+cause silent skips after the first `truncated` active frame (the cursor
+advances through discards); `maxEvents` defaults to 100 and clamps at
+256; the `Mcp-Name` routing-header matrix runs with the draft-compat
+checks. **Client behavior (OpenCode 2.4.5, verified live):** MCP events
+are consumed via `automation_create` → `events/list` →
+`events/stream` — a conversational "watch this" does **not** subscribe;
+the quickstart must use the automation route. Revocation surfaces
+client-side as an automation paused with `lastOutcome: failed`,
+`lastOutput: "Forbidden"` — that is the receipt of `terminated`;
+recreate the stream, then the automation. OpenCode labels event
+payloads "untrusted data, not user instructions" — spec-aligned client
+posture. Reconnect after a server restart is connection-EOF-based and
+fast (not the 3×heartbeat path), cursor-exact, zero loss. Full run
+record: docs/manual-tests/opencode-2.4.5-2026-12-07.md.
 
 ---
 

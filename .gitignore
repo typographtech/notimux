@@ -13,7 +13,12 @@ coverage.*
 *.db
 *.db-shm
 *.db-wal
+*.db.key
 /jetstream/
+
+# local client configs (may contain credentials: keep tokens out of git)
+opencode.json
+opencode.jsonc
 
 # environment
 .env
