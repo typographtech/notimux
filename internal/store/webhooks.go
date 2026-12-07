@@ -102,12 +102,16 @@ func (s *Store) ListWebhookSubscriptions(ctx context.Context) ([]WebhookSubscrip
 	return s.queryWebhookSubscriptions(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
 }
 
-// ListStalePendingWebhookSubscriptions returns pending rows created
-// before cutoff — crash leftovers from interrupted verification
-// handshakes. The handshake takes seconds; nothing pending is real.
+// ListStalePendingWebhookSubscriptions returns pending rows not
+// refreshed since cutoff — crash leftovers from interrupted verification
+// handshakes. The filter is `updated_at`, deliberately: the idempotent
+// upsert keeps a renewal's original `created_at`, so a live re-subscribe
+// of an old grant (the >24h verification-cache-miss case) has a stale
+// `created_at` with a fresh `updated_at` — filtering on `created_at`
+// let the engine's 500ms sweep delete such rows mid-handshake.
 func (s *Store) ListStalePendingWebhookSubscriptions(ctx context.Context, cutoff time.Time) ([]WebhookSubscription, error) {
 	return s.queryWebhookSubscriptions(ctx, webhookCols+`
-		WHERE status = ? AND created_at < ?`, WebhookSubPending, formatTime(cutoff))
+		WHERE status = ? AND updated_at < ?`, WebhookSubPending, formatTime(cutoff))
 }
 
 // SetWebhookSubscriptionStatus flips pending → active after a

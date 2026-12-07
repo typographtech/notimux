@@ -144,7 +144,7 @@ func (s *Server) registerEvents() {
 			// One page, no auth requirement of its own: the endpoint's
 			// middleware already authenticated the session; subscribing
 			// re-checks ownership on every poll.
-			return &ListEventsResult{ResultType: "complete", Events: catalogInfo()}, nil
+			return &ListEventsResult{ResultType: "complete", Events: s.catalogInfo()}, nil
 		})
 
 	mcp.AddReceivingCustomMethod(s.sdk, eventsMethodPoll,
@@ -153,13 +153,13 @@ func (s *Server) registerEvents() {
 		})
 }
 
-func catalogInfo() []EventTypeInfo {
+func (s *Server) catalogInfo() []EventTypeInfo {
 	types := make([]EventTypeInfo, 0, len(catalog))
 	for _, et := range catalog {
 		types = append(types, EventTypeInfo{
 			Name:        et.Name,
 			Description: et.Description,
-			Delivery:    []string{"poll", "push", "webhook"}, // webhook-out: M6
+			Delivery:    s.deliveryModes(),
 			InputSchema: mustJSON(map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -186,6 +186,17 @@ func catalogInfo() []EventTypeInfo {
 		})
 	}
 	return types
+}
+
+// deliveryModes advertises what this server actually serves — the M2
+// lesson, per mode: never advertise a delivery mode that answers
+// -32601. Poll and push are always on; webhook-out rides its configured
+// queue (Options.Queue), which production always wires.
+func (s *Server) deliveryModes() []string {
+	if s.opts.Queue != nil {
+		return []string{"poll", "push", "webhook"}
+	}
+	return []string{"poll", "push"}
 }
 
 // poll implements events/poll: stateless, self-contained per the spec

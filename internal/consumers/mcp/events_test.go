@@ -136,6 +136,9 @@ func pollExpectCode(ctx context.Context, t *testing.T, cs *mcp.ClientSession, pa
 
 func TestEventsListCatalog(t *testing.T) {
 	ctx := context.Background()
+	// The M2 lesson holds per-mode: never advertise what answers -32601.
+	// A Queue-less server serves poll and push only; webhook-out rides
+	// its configured queue.
 	ts, st, _, _ := newTestStack(t, Options{})
 	_, _, token := streamWithSource(t, st, "github")
 	cs := eventsClient(ctx, t, ts.URL, token)
@@ -150,9 +153,8 @@ func TestEventsListCatalog(t *testing.T) {
 	names := map[string]bool{}
 	for _, et := range res.Events {
 		names[et.Name] = true
-		// All three modes served since M6: poll, push, webhook-out.
-		if len(et.Delivery) != 3 || et.Delivery[0] != "poll" || et.Delivery[1] != "push" || et.Delivery[2] != "webhook" {
-			t.Fatalf("%s delivery = %v", et.Name, et.Delivery)
+		if len(et.Delivery) != 2 || et.Delivery[0] != "poll" || et.Delivery[1] != "push" {
+			t.Fatalf("%s delivery = %v, want [poll push] without a queue", et.Name, et.Delivery)
 		}
 		var schema struct {
 			Type     string   `json:"type"`
@@ -168,6 +170,20 @@ func TestEventsListCatalog(t *testing.T) {
 	for _, want := range []string{"github.webhook", "stripe.webhook", "webhook.received"} {
 		if !names[want] {
 			t.Fatalf("catalog missing %s", want)
+		}
+	}
+
+	// The webhook stack advertises all three.
+	wts, wst, _, _, _ := newWebhookStack(t, true)
+	_, _, wtoken := streamWithSource(t, wst, "github")
+	wcs := eventsClient(ctx, t, wts.URL, wtoken)
+	wres, err := mcp.CallCustomMethod[*ListEventsParams, *ListEventsResult](ctx, wcs, eventsMethodList, &ListEventsParams{})
+	if err != nil {
+		t.Fatalf("events/list (webhook stack): %v", err)
+	}
+	for _, et := range wres.Events {
+		if len(et.Delivery) != 3 || et.Delivery[2] != "webhook" {
+			t.Fatalf("%s delivery = %v, want webhook advertised with its queue", et.Name, et.Delivery)
 		}
 	}
 }

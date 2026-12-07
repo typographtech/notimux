@@ -25,9 +25,10 @@ import (
 
 // Callback endpoint rules that never need a dial.
 var (
-	ErrNotHTTPS  = errors.New("delivery: callback url must be https")
-	ErrBadURL    = errors.New("delivery: invalid callback url")
-	ErrBlockedIP = errors.New("delivery: callback resolves to a blocked address")
+	ErrNotHTTPS     = errors.New("delivery: callback url must be https")
+	ErrBadURL       = errors.New("delivery: invalid callback url")
+	ErrUnresolvable = errors.New("delivery: callback host does not resolve")
+	ErrBlockedIP    = errors.New("delivery: callback resolves to a blocked address")
 	// ErrRedirect surfaces from the client when a callback answers 3xx —
 	// redirects are not followed, so a public front cannot bounce a
 	// delivery to an internal target.
@@ -76,6 +77,13 @@ func ValidateURL(raw string) (*url.URL, error) {
 // Client returns the guarded HTTP client. The transport resolves,
 // classifies, and dials; the URL's hostname never reaches the dialer,
 // so TLS SNI and certificate verification keep using the original host.
+//
+// Proxy environment variables are deliberately NOT honored: with a
+// proxy, the transport dials the proxy and validateHost never runs —
+// HTTP(S)_PROXY would silently defeat the entire guard. Self-hosters
+// behind an intercepting proxy will see webhook-out fail rather than
+// route through it; that is the safe direction to fail (documented for
+// the M7 self-host guide).
 func (gc GuardConfig) Client(timeout time.Duration) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
@@ -115,7 +123,10 @@ func (gc GuardConfig) validateHost(ctx context.Context, host string) ([]netip.Ad
 	}
 	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil || len(addrs) == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrBlockedIP, "unresolvable host")
+		// Unresolvable is its own category, not "blocked": the answer
+		// shapes the client-facing reason, and DNS failure is a
+		// reachability fact. Still fail-closed either way.
+		return nil, ErrUnresolvable
 	}
 	ips := make([]netip.Addr, 0, len(addrs))
 	for _, a := range addrs {

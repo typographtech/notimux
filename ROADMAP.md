@@ -186,8 +186,9 @@ widen `core.Log`, the consumer side owns a second small interface —
 `internal/delivery.Queue` (`Ensure` / `Fetch` / `Watermark` / `Remove`, per
 subscription) — implemented by the bus over JetStream durable pull consumers
 and by an in-memory twin for tests (`internal/delivery/memtest`). The core
-stays pure; only the MCP consumer imports the Queue; the bus satisfies the
-interface structurally, so the spine never learns deliveries exist. An
+stays pure and never imports the seam, so the spine never learns deliveries
+exist; the MCP consumer is the Queue's only user, and the bus is its only
+production implementer (pinned by a compile-time assertion). An
 existing consumer is never re-pointed: its pending set and ack floor are the
 truth, and the start position applies only at creation.
 

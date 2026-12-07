@@ -71,11 +71,12 @@ func (m *Mem) Ensure(_ context.Context, streamID, subID string, after int64) err
 		return nil
 	}
 	m.subs[k] = &memSub{
-		streamID:    streamID,
-		after:       after,
-		ackedFloor:  after,
-		ackedBeyond: make(map[int64]bool),
-		pending:     make(map[int64]*memPend),
+		streamID:      streamID,
+		after:         after,
+		deliveredUpTo: after, // fresh delivery begins strictly beyond the grant's start position
+		ackedFloor:    after,
+		ackedBeyond:   make(map[int64]bool),
+		pending:       make(map[int64]*memPend),
 	}
 	return nil
 }
@@ -180,7 +181,15 @@ func (d *memDue) Ack(_ context.Context) error {
 func (d *memDue) Nak(_ context.Context, delay time.Duration) error {
 	d.m.mu.Lock()
 	defer d.m.mu.Unlock()
-	if p, ok := d.m.subs[key(d.streamID, d.subID)].pending[d.seq]; ok {
+	// Same existence guard as Ack: the subscription may have been
+	// removed (unsubscribe or teardown racing this pass) between Fetch
+	// and Nak — the broker answers that with an error the engine
+	// tolerates; the twin must not panic.
+	sub, ok := d.m.subs[key(d.streamID, d.subID)]
+	if !ok {
+		return nil
+	}
+	if p, ok := sub.pending[d.seq]; ok {
 		p.nextAt = time.Now().Add(delay)
 	}
 	return nil

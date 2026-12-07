@@ -73,11 +73,14 @@ func VerifyCallback(ctx context.Context, client *http.Client, url, subID string,
 
 	resp, err := client.Do(req)
 	if err != nil {
-		// Category order matters: a guard refusal is not a network
-		// failure — "address blocked" is the SSRF verdict, and it must
-		// survive the transport's error wrapping.
+		// Category order matters: guard verdicts are not network
+		// failures — "address blocked" and "unresolvable" must survive
+		// the transport's error wrapping.
 		if errors.Is(err, ErrBlockedIP) {
 			return ErrBlockedIP
+		}
+		if errors.Is(err, ErrUnresolvable) {
+			return ErrUnresolvable
 		}
 		if errors.Is(err, ErrRedirect) {
 			return ErrEndpointRejected

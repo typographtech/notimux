@@ -306,6 +306,8 @@ func callbackReason(err error) string {
 	switch {
 	case errors.Is(err, delivery.ErrBlockedIP):
 		return "callback address blocked"
+	case errors.Is(err, delivery.ErrUnresolvable):
+		return "callback address unresolvable"
 	case errors.Is(err, delivery.ErrNotHTTPS), errors.Is(err, delivery.ErrBadURL):
 		return "callback url invalid"
 	case errors.Is(err, delivery.ErrEndpointUnreachable):

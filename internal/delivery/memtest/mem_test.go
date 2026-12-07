@@ -2,6 +2,7 @@ package memtest
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -231,5 +232,55 @@ func TestMemQueueRemoveAndIsolation(t *testing.T) {
 	}
 	if other := fetchAll(t, m, stream, "sub_2", 16); len(other) != 1 {
 		t.Fatalf("sibling subscription disturbed by Remove: %+v", other)
+	}
+}
+
+// TestMemQueueRespectsGrantStart pins the seam contract at the position
+// it was violated (M6 review): a grant beginning after position N must
+// never hand out positions ≤ N. Every engine test subscribed on empty
+// streams, so the zero-value bug was invisible until the audit.
+func TestMemQueueRespectsGrantStart(t *testing.T) {
+	ctx := context.Background()
+	log := logtest.NewMem()
+	m := New(log)
+	const stream, sub = "strm_start", "sub_1"
+
+	for i := 1; i <= 5; i++ {
+		mustAppend(t, log, stream, fmt.Sprintf("evt_%d", i))
+	}
+	if err := m.Ensure(ctx, stream, sub, 3); err != nil {
+		t.Fatalf("ensure: %v", err)
+	}
+
+	dues := fetchAll(t, m, stream, sub, 16)
+	if len(dues) != 2 || dues[0].Seq != 4 || dues[1].Seq != 5 {
+		t.Fatalf("dues = %+v, want exactly [4 5] — pre-grant positions leaked", dues)
+	}
+}
+
+// TestMemQueueNakAfterRemoveIsSafe pins the twin's error parity: the
+// broker answers Nak-on-a-removed-subscription with an error the engine
+// tolerates; the twin must not panic where production errors.
+func TestMemQueueNakAfterRemoveIsSafe(t *testing.T) {
+	ctx := context.Background()
+	log := logtest.NewMem()
+	m := New(log)
+	const stream, sub = "strm_nakgone", "sub_1"
+
+	_ = m.Ensure(ctx, stream, sub, 0)
+	mustAppend(t, log, stream, "evt_1")
+	dues, err := m.Fetch(ctx, stream, sub, 16)
+	if err != nil || len(dues) != 1 {
+		t.Fatalf("fetch: %v, %d dues", err, len(dues))
+	}
+	if err := m.Remove(ctx, stream, sub); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	// Must neither panic nor error.
+	if err := dues[0].Nak(ctx, time.Millisecond); err != nil {
+		t.Fatalf("nak after remove: %v", err)
+	}
+	if err := dues[0].Ack(ctx); err != nil {
+		t.Fatalf("ack after remove: %v", err)
 	}
 }

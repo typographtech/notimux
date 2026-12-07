@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -198,13 +199,18 @@ func (e *webhookEngine) deliver(ctx context.Context, sub store.WebhookSubscripti
 	}
 
 	// Gap detection seeds from the watermark (the ack floor) when this
-	// process has not yet delivered on this subscription.
+	// process has not yet delivered on this subscription. The watermark
+	// is the only sound basis for a first pass — guessing (-1) would
+	// emit a false gap whose cursor tells a trusting receiver to skip
+	// positions it may not have. On a transient queue failure, skip the
+	// subscription this tick and try again.
 	seen, known := e.lastSeq[sub.ID]
 	if !known {
-		seen = -1
-		if wm, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID); err == nil {
-			seen = wm
+		wm, err := e.queue.Watermark(ctx, sub.StreamID, sub.ID)
+		if err != nil {
+			return
 		}
+		seen = wm
 	}
 
 	for _, due := range dues {
@@ -276,8 +282,13 @@ func (e *webhookEngine) attempt(ctx context.Context, sub store.WebhookSubscripti
 	}
 	_ = due.Nak(ctx, e.retry(due.Attempts()))
 	category := "callback unreachable"
-	if err == nil {
+	switch {
+	case err == nil:
 		category = statusCategory(resp.StatusCode)
+	case errors.Is(err, delivery.ErrRedirect):
+		// A redirect is this server's policy refusal, not the receiver
+		// being down — its own category, so lastError doesn't mislead.
+		category = "callback redirected"
 	}
 	_ = e.s.opts.Store.MarkWebhookError(ctx, sub.ID, category, now)
 }
@@ -316,7 +327,12 @@ func (e *webhookEngine) terminate(ctx context.Context, sub store.WebhookSubscrip
 }
 
 // teardown removes the row and the queue state, row first — the order
-// that cannot strand a delivering consumer against a deleted row.
+// that cannot strand a delivering consumer against a deleted row. The
+// reverse crash window (row deleted, process dies before Queue.Remove)
+// strands a consumer holding at most its pending set; retention bounds
+// it (eviction clears pending at the age ceiling) and the stream's own
+// deletion removes the consumer with the stream. Accepted for v0.1;
+// revisit only if consumer accounting ever matters operationally.
 func (e *webhookEngine) teardown(ctx context.Context, sub store.WebhookSubscription) {
 	_ = e.s.opts.Store.DeleteWebhookSubscription(ctx, sub.ID)
 	_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)

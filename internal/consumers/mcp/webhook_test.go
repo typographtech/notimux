@@ -607,6 +607,109 @@ func TestWebhookUnsubscribeStopsDelivery(t *testing.T) {
 	}
 }
 
+// TestWebhookEngineWatermarkErrorSkipsSub pins the review-batch
+// hardening: with no basis for gap detection (Watermark failing), the
+// engine skips the subscription this pass — it must NOT guess a
+// position and emit a false gap, whose cursor would tell a trusting
+// receiver to skip events. The skipped due stays in flight (the
+// broker's AckWait semantics), so the control leg runs on a second,
+// untouched subscription. The engine here is never started; the test
+// drives deliver() directly for determinism.
+func TestWebhookEngineWatermarkErrorSkipsSub(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/wm.db")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	log := logtest.NewMem()
+	queue := memtest.New(log)
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	acct, err := st.CreateAccount(ctx, "wm-probe")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	mkSub := func(name, eventID string) (store.WebhookSubscription, string) {
+		strm, err := st.CreateStream(ctx, acct.ID, name, "github")
+		if err != nil {
+			t.Fatalf("stream: %v", err)
+		}
+		now := time.Now()
+		sub := store.WebhookSubscription{
+			ID:           "sub_wm_" + name,
+			OwnerAccount: acct.ID,
+			StreamID:     strm.ID,
+			URL:          rs.URL,
+			EventName:    "github.webhook",
+			Arguments:    `{"stream":"` + strm.ID + `"}`,
+			Secret:       testWhsec(t),
+			Status:       store.WebhookSubActive,
+			ExpiresAt:    now.Add(time.Hour),
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		if err := st.UpsertWebhookSubscription(ctx, &sub); err != nil {
+			t.Fatalf("upsert sub: %v", err)
+		}
+		appendEnvelope(t, log, strm.ID, eventID, now)
+		if err := queue.Ensure(ctx, strm.ID, sub.ID, 0); err != nil {
+			t.Fatalf("ensure queue: %v", err)
+		}
+		return sub, strm.ID
+	}
+	subA, _ := mkSub("broken leg", "evt_wm")
+	subB, _ := mkSub("control leg", "evt_ctl")
+
+	srv := New(Options{
+		Store:               st,
+		Log:                 log,
+		Queue:               queue,
+		Version:             "test",
+		Logger:              noopLogger(),
+		WebhookAllowPrivate: true,
+		WebhookTLS:          &tls.Config{InsecureSkipVerify: true},
+	})
+	if srv.engine == nil {
+		t.Fatal("engine not built")
+	}
+
+	// The broken view: Watermark fails, everything else works. The pass
+	// skips the subscription entirely — no delivery, and crucially no
+	// false gap envelope.
+	srv.engine.queue = brokenWatermark{queue}
+	srv.engine.deliver(ctx, subA)
+	if posts := recv.eventPosts(); len(posts) != 0 {
+		t.Fatalf("delivered despite watermark failure: %+v", posts)
+	}
+	if gaps := recv.envelopePosts("gap"); len(gaps) != 0 {
+		t.Fatalf("false gap emitted on a watermark failure: %+v", gaps)
+	}
+
+	// Control leg on the untouched subscription: the healthy watermark
+	// delivers on the very same call shape — the skip was the
+	// watermark, nothing else.
+	srv.engine.queue = queue
+	srv.engine.deliver(ctx, subB)
+	if posts := recv.eventPosts(); len(posts) != 1 || posts[0].ID != "evt_ctl" {
+		t.Fatalf("control delivery = %+v", posts)
+	}
+}
+
+// brokenWatermark fails only Watermark — the exact transient the
+// hardening guards against.
+type brokenWatermark struct{ deliveryQueue }
+
+func (b brokenWatermark) Watermark(context.Context, string, string) (int64, error) {
+	return 0, errors.New("queue unavailable")
+}
+
 // TestWebhookExpiredGrantSwept exercises the engine's TTL sweep
 // (ROADMAP.md §4, the one sweeper M6 adds) without waiting out a real
 // grant: an already-expired active row is torn down on the next pass.

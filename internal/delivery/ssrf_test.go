@@ -136,6 +136,18 @@ func TestGuardClientBlocksHostname(t *testing.T) {
 	}
 }
 
+// TestGuardUnresolvableCategory pins the DNS-failure category: a host
+// that cannot resolve is unresolvable, not blocked — fail-closed either
+// way, but the client-facing reason should say what actually happened.
+// The .invalid TLD (RFC 6761) is guaranteed never to resolve.
+func TestGuardUnresolvableCategory(t *testing.T) {
+	gc := GuardConfig{AllowPrivate: true} // even relaxed: resolution is still required
+	_, err := gc.validateHost(context.Background(), "no-such-host-m6.invalid")
+	if !errors.Is(err, ErrUnresolvable) {
+		t.Fatalf("err = %v, want ErrUnresolvable", err)
+	}
+}
+
 func TestGuardClientRefusesRedirects(t *testing.T) {
 	// The first hop is public (the test relaxes the guard so the dial
 	// succeeds); the redirect target is the point — it must never be
