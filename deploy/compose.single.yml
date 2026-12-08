@@ -1,0 +1,26 @@
+# Self-host: one notimux container with embedded NATS + SQLite, all
+# persistent state under ./data (DB, JetStream store, key file).
+#
+#   docker compose -f deploy/compose.single.yml up -d
+#
+# TLS: terminate in front (caddy/nginx) for anything reachable off-host;
+# notimux itself speaks plain HTTP behind the proxy (ROADMAP §9).
+services:
+  notimux:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      # The externally reachable base; webhook URLs handed to providers
+      # are built from it.
+      NOTIMUX_BASE_URL: ${NOTIMUX_BASE_URL:-http://localhost:8080}
+      # Set to gate registration on a public instance:
+      # NOTIMUX_INVITE_CODE: change-me
+      # Optional surfaces (defaults shown):
+      # NOTIMUX_FEEDS_ENABLED: "true"
+      # NOTIMUX_MAX_PUSH_STREAMS: "64"
+    restart: unless-stopped

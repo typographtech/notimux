@@ -247,9 +247,20 @@ func serve(args []string) error {
 		}
 	case <-ctx.Done():
 		log.Info("shutting down")
+		// The graceful window, then the daemon contract: long-lived SSE
+		// streams never "complete", so a bounded Shutdown waits its
+		// full time on them — and its DeadlineExceeded must not become
+		// exit 1 (issue #4: under systemd every restart would report
+		// "failed"). Close what remains; clients reconnect by design —
+		// the M5 manual test verified EOF-fast reconnect with cursor
+		// resume, zero loss.
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("graceful bound elapsed; closing remaining streams", "error", err.Error())
+			_ = httpSrv.Close()
+		}
+		return nil
 	}
 	return nil
 }
