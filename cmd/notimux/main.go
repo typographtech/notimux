@@ -133,7 +133,12 @@ func serve(args []string) error {
 		return err
 	}
 	log.Info("ingest configs encrypted at rest",
-		"key_source", map[bool]string{true: "env", false: "key file"}[cfg.SecretKey != ""])
+		"key_source", map[bool]string{true: "env", false: "key file"}[cfg.SecretKey != ""],
+		// The resolved key path, visible at startup: the practical
+		// mitigation for the --db/--secret-key-file decoupling (issue
+		// #7) — an operator can see exactly which file backs the
+		// encryption before any secrets land in it.
+		"key_file", cfg.SecretKeyFile)
 
 	busCfg := bus.Config{
 		RetentionAge:      cfg.RetentionAge,
@@ -227,6 +232,9 @@ func serve(args []string) error {
 		Addr:              cfg.Addr,
 		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
+		// Idle keep-alives get recycled so connection slots can't be
+		// squatted indefinitely (the VPS pre-flight item).
+		IdleTimeout: 120 * time.Second,
 	}
 
 	errCh := make(chan error, 1)

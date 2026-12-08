@@ -75,6 +75,12 @@ type Config struct {
 	// tools the official SEP-3415 suite probes for. Never enable in
 	// production.
 	ConformanceControls bool
+
+	// MaxAccounts is a global account-creation ceiling. Zero means
+	// unlimited. For an invite-gated friends instance this is
+	// belt-and-suspenders: even a leaked invite code cannot mint
+	// unbounded accounts.
+	MaxAccounts int64
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -115,6 +121,10 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxAccounts, err := envInt64("MAX_ACCOUNTS", 0)
+	if err != nil {
+		return Config{}, err
+	}
 
 	c := Config{
 		Addr:                env("ADDR", ":8080"),
@@ -133,6 +143,7 @@ func FromEnv() (Config, error) {
 		FeedsEnabled:        feedsEnabled,
 		MaxPushStreams:      maxPushStreams,
 		ConformanceControls: conformanceControls,
+		MaxAccounts:         maxAccounts,
 	}
 
 	if maxBodyBytes <= 0 {

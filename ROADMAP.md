@@ -3,13 +3,16 @@
 *The consolidated plan for notimux, a notification muxer for agents (and, by
 design, everyone else).*
 
-> **Status: M6 complete (2026-12-07).** M0–M6 are implemented, tested,
+> **Status: M7 complete (2026-12-08).** M0–M7 are implemented, tested,
 > and live-smoked — the core log, MCP stream tools, all four ingest
-> adapters, and all three Events delivery modes (poll, push,
-> webhook-out) against the same content-blind envelope log. Everything
-> below is the implemented architecture, not just the plan; what
-> remains is M7 (conformance, the RSS seam proof, deploy, v0.1.0). It
-> is still written against the MCP Events extension's Beta status as of
+> adapters, all three Events delivery modes (poll, push, webhook-out)
+> against the same content-blind envelope log, the official SEP-3415
+> conformance suite graded locally (with the scores and failure
+> taxonomy in `docs/conformance/`), the RSS seam proof with its
+> mechanical modularity gate, deploy artifacts, and the operator's and
+> agent author's guides. Everything below is the implemented
+> architecture; what remains is the v0.1.0 tag, pending review. It is
+> still written against the MCP Events extension's Beta status as of
 > December 2026 (see §13, Risks). Change it deliberately, and change it
 > here first.
 

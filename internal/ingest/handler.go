@@ -179,27 +179,46 @@ func capMeta(m map[string]string) map[string]string {
 type keyLimiters struct {
 	mu    sync.Mutex
 	m     map[string]*rate.Limiter
+	last  map[string]time.Time
 	rl    rate.Limit
 	burst int
 }
 
 func newKeyLimiters(rl rate.Limit, burst int) *keyLimiters {
-	return &keyLimiters{m: make(map[string]*rate.Limiter), rl: rl, burst: burst}
+	return &keyLimiters{m: make(map[string]*rate.Limiter), last: make(map[string]time.Time), rl: rl, burst: burst}
 }
 
 const maxTrackedKeys = 100_000
 
+// staleKeyAfter is when an idle limiter becomes prunable. Old entries
+// (a source IP that stopped sending, a stream that went quiet) are
+// safe to forget; their token buckets refill while untracked.
+const staleKeyAfter = time.Hour
+
 func (l *keyLimiters) Allow(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// Opportunistic prune instead of a wholesale reset: a wholesale
+	// reset (the first draft) could be *sprayed* — an attacker sending
+	// 100k requests from distinct sources would wipe every honest
+	// stream's limit in one shot. This sweep only forgets entries idle
+	// long enough for their buckets to have fully refilled anyway.
+	if len(l.m) >= maxTrackedKeys/2 {
+		for k := range l.m {
+			if time.Since(l.last[k]) > staleKeyAfter {
+				delete(l.m, k)
+				delete(l.last, k)
+			}
+		}
+	}
+
 	lim, ok := l.m[key]
 	if !ok {
-		if len(l.m) >= maxTrackedKeys {
-			l.m = make(map[string]*rate.Limiter)
-		}
 		lim = rate.NewLimiter(l.rl, l.burst)
 		l.m[key] = lim
 	}
+	l.last[key] = time.Now()
 	return lim.Allow()
 }
 

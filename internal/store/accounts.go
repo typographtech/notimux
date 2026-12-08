@@ -115,3 +115,13 @@ func (s *Store) AccountByName(ctx context.Context, name string) (core.Account, e
 	acct.CreatedAt = at
 	return acct, nil
 }
+
+// CountAccounts reports the total number of registered accounts — the
+// store side of the global creation ceiling (NOTIMUX_MAX_ACCOUNTS).
+func (s *Store) CountAccounts(ctx context.Context) (int64, error) {
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM accounts`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count accounts: %w", err)
+	}
+	return n, nil
+}

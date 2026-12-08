@@ -71,6 +71,9 @@ type registerRequest struct {
 
 // handleRegister creates an account and mints its first token (shown once,
 // never stored). Registration is open unless an invite code is configured.
+// The global account ceiling (NOTIMUX_MAX_ACCOUNTS, default unlimited) is a
+// belt-and-suspenders bound: even a leaked invite code cannot mint unbounded
+// accounts.
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !s.ips.Allow(clientIP(r)) {
 		writeError(w, http.StatusTooManyRequests, "registration rate limit exceeded; slow down")
@@ -90,6 +93,17 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if !auth.CheckInvite(req.InviteCode, s.cfg.InviteCode) {
 		writeError(w, http.StatusForbidden, "registration requires a valid invite code")
 		return
+	}
+
+	// The global ceiling: store-enforced, so it holds even if the
+	// process-local rate limiter is bypassed or multiple replicas run
+	// (ROADMAP §7, the friends-VPS review 2026-12-08).
+	if s.cfg.MaxAccounts > 0 {
+		if n, err := s.store.CountAccounts(r.Context()); err == nil && n >= s.cfg.MaxAccounts {
+			s.log.Warn("account ceiling reached", "count", n, "max", s.cfg.MaxAccounts)
+			writeError(w, http.StatusTooManyRequests, "account limit reached; contact the operator")
+			return
+		}
 	}
 
 	acct, err := s.store.CreateAccount(r.Context(), req.Name)

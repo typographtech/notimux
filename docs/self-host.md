@@ -35,6 +35,7 @@ steps over REST (`POST /v1/agents`, `POST /v1/streams`).
 | `NOTIMUX_JS_MAX_STORE_MB` | — | 2048 | total JetStream store ceiling |
 | `NOTIMUX_MAX_BODY_BYTES` | — | 1 MiB | inbound webhook body cap |
 | `NOTIMUX_MAX_STREAMS` | — | 20 | streams per account |
+| `NOTIMUX_MAX_ACCOUNTS` | — | unlimited | global account-creation ceiling (store-enforced) |
 | `NOTIMUX_MAX_PUSH_STREAMS` | — | 64 | concurrent push streams per account per event type — a runaway guard, not a quota (floor 3) |
 | `NOTIMUX_FEEDS_ENABLED` | `--feeds` | on | per-stream RSS feeds; false removes the surface entirely |
 | `NOTIMUX_CONFORMANCE_CONTROLS` | `--conformance-controls` | off | fixture tools for the SEP-3415 conformance suite; test instances only |
@@ -97,3 +98,43 @@ deliberate postures:
 - **Scaling:** the self-host shape is one node. Multi-replica SaaS
   (external NATS + Postgres) is the deferred path in ROADMAP §9,
   behind its pre-SaaS checklist.
+- **Lost the key file?** The database survives — accounts, streams,
+  tokens are all plaintext columns. What's lost is the *sealed HMAC
+  secrets* upstream providers sign with. Recovery: re-provision every
+  stream's credential (`rotate_secret` for notimux-generated secrets,
+  `set_stream_secret` for provider-generated ones — neither needs the
+  old bytes). Then back up the new key with the database.
+
+## Going public on a VPS (pre-flight)
+
+For a friends-only, invite-gated instance reachable from the
+internet:
+
+1. **Set a strong, unique `NOTIMUX_INVITE_CODE`** — this is the real
+   gate. Rotate it if it leaks. The per-IP registration limit
+   (0.2 req/s, burst 3) is process-local; don't rely on it as the
+   primary defense.
+2. **Set `NOTIMUX_MAX_ACCOUNTS`** (e.g. 20 for a friends group) as a
+   global ceiling — belt-and-suspenders so even a leaked invite code
+   can't mint unbounded accounts. Store-enforced, not rate-limited.
+3. **Run behind Caddy/nginx with TLS** — notimux speaks plain HTTP;
+   terminate TLS in front. Only expose the HTTP port. (The embedded
+   NATS is `DontListen: true` — no TCP port exists at all, so there's
+   nothing to firewall; the caution about publishing 4222 applies to
+   the external-NATS SaaS shape only.)
+4. **Pin `--secret-key-file`** if you pass a non-default `--db`. The
+   startup log now shows the resolved path — verify it before handing
+   out invite codes.
+5. **Back up both files together** (DB + key) and test a restore
+   before you depend on it.
+6. **Set `NOTIMUX_FEEDS_ENABLED=false`** unless you specifically want
+   the RSS surface. Feed URLs are bearer credentials — if you enable
+   them, tell users to treat the URL like a password.
+7. **Confirm `NOTIMUX_CONFORMANCE_CONTROLS` is unset** — the startup
+   log shows its state; verify it's off.
+8. **Tell friends** to treat their bearer token and any feed URL as
+   secrets, and to keep the invite code out-of-band.
+9. **Monitor disk** — the JetStream store is bounded by
+   `NOTIMUX_JS_MAX_STORE_MB` (default 2 GiB) and per-stream retention
+   (7 days / 256 MiB by default), so it shouldn't grow unbounded, but
+   watch the volume anyway.
