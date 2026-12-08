@@ -96,6 +96,8 @@ func serve(args []string) error {
 	jsDir := fs.String("jsdir", cfg.JSDir, "embedded JetStream storage directory")
 	invite := fs.String("invite-code", cfg.InviteCode, "registration invite code; empty means open registration")
 	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
+	maxPushStreams := fs.Int64("max-push-streams", cfg.MaxPushStreams, "concurrent events/stream cap per principal — a runaway guard far above honest use (default 64, minimum 3)")
+	conformance := fs.Bool("conformance-controls", cfg.ConformanceControls, "register events_conformance_* fixture tools (conformance instances only, never production)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -109,6 +111,11 @@ func serve(args []string) error {
 	cfg.Addr, cfg.BaseURL, cfg.DBPath = *addr, *baseURL, *dbPath
 	cfg.NATSURL, cfg.JSDir, cfg.InviteCode = *natsURL, *jsDir, *invite
 	cfg.FeedsEnabled = *feeds
+	cfg.MaxPushStreams = *maxPushStreams
+	cfg.ConformanceControls = *conformance
+	if cfg.MaxPushStreams < 3 {
+		return fmt.Errorf("--max-push-streams must be at least 3 (the spec requires three concurrent streams on one type to stay open)")
+	}
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -190,13 +197,15 @@ func serve(args []string) error {
 	// (M5), and webhook-out (M6) — the bus IS the delivery queue
 	// (JetStream durable pull consumers, ROADMAP §4 seam note).
 	mcpSrv := notimuxmcp.New(notimuxmcp.Options{
-		Streams:         svc,
-		Store:           st,
-		Log:             b,
-		Queue:           b,
-		Version:         version,
-		Logger:          log,
-		AdvertiseEvents: true,
+		Streams:             svc,
+		Store:               st,
+		Log:                 b,
+		Queue:               b,
+		Version:             version,
+		Logger:              log,
+		AdvertiseEvents:     true,
+		MaxPushStreams:      cfg.MaxPushStreams,
+		ConformanceControls: cfg.ConformanceControls,
 	})
 	// The webhook-out engine runs until shutdown: bounded in-process
 	// goroutine, stopped by the signal context with the server.
@@ -228,6 +237,7 @@ func serve(args []string) error {
 		"version", version,
 		"open_registration", cfg.InviteCode == "",
 		"feeds", cfg.FeedsEnabled,
+		"conformance_controls", cfg.ConformanceControls,
 	)
 
 	select {

@@ -61,6 +61,17 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
 - **The core is content-blind by design** (ROADMAP §2), which keeps the
   blast radius of any payload-borne attack small: notimux stores bytes and
   relays them; interpretation happens in consumers.
+- **Conformance profile (`NOTIMUX_CONFORMANCE_CONTROLS`, default off):**
+  test instances only, never production. When enabled, the server
+  registers three `events_conformance_*` fixture tools the official
+  SEP-3415 suite probes for: `quota` (read-only — reports the push-stream
+  cap), `subscribe_as` (creates a synthetic second tenant's
+  subscription, identity-only and deliberately lapsed so the delivery
+  engine suspends it — nothing is ever POSTed), and
+  `subscription_exists` (read-only registry lookup). None of them
+  exposes state an ordinary account could not already reach, and the
+  startup log shows the profile's state — but a production instance
+  should leave it off on principle.
 
 ## Deployment notes
 

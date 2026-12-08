@@ -393,6 +393,18 @@ principal authenticated.
   process-local caveat as above.
 - Stream creation (M2): per-account cap (default 20) → `ResourceExhausted`
   (`-32025`) with `data.limit: "streams"`.
+- Push streams (M7): per-(principal, event type) concurrency cap
+  (default 64, `NOTIMUX_MAX_PUSH_STREAMS`, floor 3) → the same
+  `-32025` shape. A runaway guard, never a quota: the spec exempts
+  `events/stream` from general concurrency caps (three on one type
+  must always fit), so the default sits far above honest use — the
+  M7 measurements put idle streams at ≈350/core, and the conformance
+  suite's own probes taught the per-type accounting (the quota
+  control reports `webhook.received`, a different type than the
+  scenarios' own probes). The conformance profile
+  (`NOTIMUX_CONFORMANCE_CONTROLS`, default off, test instances only)
+  registers the `events_conformance_*` fixture tools the suite
+  probes for.
 - Ingest (M3): per-IP (20 req/s, burst 100) and per-stream (10 req/s,
   burst 50) rate limits; body ≤ 1 MiB (`NOTIMUX_MAX_BODY_BYTES`);
   `Meta` ≤ 16 keys / 1 KiB total.
@@ -485,7 +497,9 @@ Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 `NOTIMUX_MAX_BODY_BYTES`, `NOTIMUX_SECRET_KEY` (base64, 32 bytes) or
 `NOTIMUX_SECRET_KEY_FILE` (auto-generated default `<db>.key`),
 `NOTIMUX_FEEDS_ENABLED` (default on; false removes the RSS surface
-entirely), heartbeat/retry knobs. TLS termination in front
+entirely), `NOTIMUX_MAX_PUSH_STREAMS` (default 64, floor 3),
+`NOTIMUX_CONFORMANCE_CONTROLS` (default off; test instances only),
+heartbeat/retry knobs. TLS termination in front
 (caddy/nginx); webhook-out requires `https` callbacks regardless.
 
 **Pre-SaaS checklist:** replace the process-local registration limiter

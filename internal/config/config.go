@@ -62,6 +62,19 @@ type Config struct {
 	// (M7, ROADMAP §7). Default on; false removes the surface
 	// entirely — the route is never registered.
 	FeedsEnabled bool
+
+	// MaxPushStreams caps concurrent events/stream requests per
+	// principal (M7, ROADMAP §7) — a runaway guard, NOT a quota:
+	// the spec exempts events/stream from general concurrency caps,
+	// so the default sits far above any honest client (agents watch
+	// a handful; the M7 measurements put idle streams at ~350/core).
+	// Default 64.
+	MaxPushStreams int64
+
+	// ConformanceControls registers the events_conformance_* fixture
+	// tools the official SEP-3415 suite probes for. Never enable in
+	// production.
+	ConformanceControls bool
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -91,22 +104,35 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxPushStreams, err := envInt64("MAX_PUSH_STREAMS", 64)
+	if err != nil {
+		return Config{}, err
+	}
+	if maxPushStreams < 3 {
+		return Config{}, fmt.Errorf("config: NOTIMUX_MAX_PUSH_STREAMS must be at least 3 (the spec requires three concurrent streams on one type to stay open)")
+	}
+	conformanceControls, err := envBool("CONFORMANCE_CONTROLS", false)
+	if err != nil {
+		return Config{}, err
+	}
 
 	c := Config{
-		Addr:              env("ADDR", ":8080"),
-		BaseURL:           strings.TrimRight(env("BASE_URL", "http://localhost:8080"), "/"),
-		DBPath:            env("DB", "notimux.db"),
-		NATSURL:           env("NATS_URL", ""),
-		JSDir:             env("JSDIR", "jetstream"),
-		InviteCode:        env("INVITE_CODE", ""),
-		MaxBodyBytes:      maxBodyBytes,
-		RetentionAge:      time.Duration(retentionDays*24) * time.Hour,
-		RetentionMaxBytes: retentionMaxMB << 20,
-		JSMaxStoreBytes:   jsMaxStoreMB << 20,
-		MaxStreams:        maxStreams,
-		SecretKey:         env("SECRET_KEY", ""),
-		SecretKeyFile:     env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
-		FeedsEnabled:      feedsEnabled,
+		Addr:                env("ADDR", ":8080"),
+		BaseURL:             strings.TrimRight(env("BASE_URL", "http://localhost:8080"), "/"),
+		DBPath:              env("DB", "notimux.db"),
+		NATSURL:             env("NATS_URL", ""),
+		JSDir:               env("JSDIR", "jetstream"),
+		InviteCode:          env("INVITE_CODE", ""),
+		MaxBodyBytes:        maxBodyBytes,
+		RetentionAge:        time.Duration(retentionDays*24) * time.Hour,
+		RetentionMaxBytes:   retentionMaxMB << 20,
+		JSMaxStoreBytes:     jsMaxStoreMB << 20,
+		MaxStreams:          maxStreams,
+		SecretKey:           env("SECRET_KEY", ""),
+		SecretKeyFile:       env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
+		FeedsEnabled:        feedsEnabled,
+		MaxPushStreams:      maxPushStreams,
+		ConformanceControls: conformanceControls,
 	}
 
 	if maxBodyBytes <= 0 {

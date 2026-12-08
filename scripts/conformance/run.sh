@@ -31,7 +31,11 @@ echo "== building notimux + harness into $WORK"
 go build -o "$WORK/notimux" ./cmd/notimux
 go build -o "$WORK/conformance" ./scripts/conformance
 
-echo "== starting throwaway notimux on :$PORT"
+echo "== starting throwaway notimux on :$PORT (conformance profile on)"
+# The conformance profile registers the events_conformance_* fixture
+# tools the suite probes for (quota, subscribe_as,
+# subscription_exists) — test instances only, never production.
+NOTIMUX_CONFORMANCE_CONTROLS=true \
 "$WORK/notimux" serve --addr "127.0.0.1:$PORT" --db "$WORK/conf.db" --jsdir "$WORK/js" \
     --base-url "http://127.0.0.1:$PORT" >/dev/null 2>&1 &
 SERVER_PID=$!

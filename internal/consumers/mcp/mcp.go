@@ -69,6 +69,19 @@ type Options struct {
 	// (webhook.go). Test knobs.
 	DeliveryTick         time.Duration
 	DeliveryRetryBackoff func(attempt int64) time.Duration
+
+	// MaxPushStreams caps concurrent events/stream requests per
+	// principal (ROADMAP §7; the conformance quota row probes it) —
+	// a runaway guard, not a quota: the spec exempts events/stream
+	// from general concurrency caps, so the default sits far above
+	// any honest client. Default 64; never below 3.
+	MaxPushStreams int64
+
+	// ConformanceControls registers the events_conformance_* fixture
+	// tools the official SEP-3415 suite probes for (quota,
+	// subscribe_as, subscription_exists). Test/conformance instances
+	// only — never enable in production.
+	ConformanceControls bool
 }
 
 // Server is notimux's MCP server.
@@ -79,6 +92,8 @@ type Server struct {
 	// deliveryClient is the SSRF-guarded client for the verification
 	// handshake; the engine keeps its own (delivery-timeout) twin.
 	deliveryClient *http.Client
+	// pushSlots counts live push streams per principal.
+	pushSlots *streamSlots
 }
 
 // New builds the MCP server and registers the stream tools.
@@ -98,10 +113,23 @@ func New(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	s := &Server{opts: opts, sdk: sdk}
+	// The push-stream cap: default 8; the spec's floor is 3 (three
+	// concurrent streams on one type must stay open), so a smaller
+	// value is raised to it rather than accepted — a cap below 3 would
+	// fail a spec MUST silently.
+	if opts.MaxPushStreams <= 0 {
+		opts.MaxPushStreams = 64
+	}
+	if opts.MaxPushStreams < 3 {
+		opts.MaxPushStreams = 3
+	}
+	s := &Server{opts: opts, sdk: sdk, pushSlots: newStreamSlots()}
 	s.registerTools()
 	s.registerEvents()
 	s.registerEventsStream()
+	if opts.ConformanceControls {
+		s.registerConformanceControls()
+	}
 	if opts.Queue != nil {
 		// Webhook-out (M6): the guarded callback client, the engine,
 		// and the events/subscribe surface arrive together — a server

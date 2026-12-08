@@ -92,3 +92,26 @@ func touchNeeded(lastUsed sql.NullString) bool {
 	}
 	return time.Since(t) >= touchInterval
 }
+
+// AccountByName resolves an account by its name, oldest first when
+// several share it. ErrNotFound when none does.
+func (s *Store) AccountByName(ctx context.Context, name string) (core.Account, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, name, created_at FROM accounts
+		WHERE name = ? ORDER BY created_at LIMIT 1`, name,
+	)
+	var acct core.Account
+	var created string
+	if err := row.Scan(&acct.ID, &acct.Name, &created); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Account{}, ErrNotFound
+		}
+		return core.Account{}, fmt.Errorf("store: account by name: %w", err)
+	}
+	at, err := parseTime(created)
+	if err != nil {
+		return core.Account{}, fmt.Errorf("store: account by name: %w", err)
+	}
+	acct.CreatedAt = at
+	return acct, nil
+}

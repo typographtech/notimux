@@ -183,6 +183,19 @@ func (s *Server) streamEvents(ctx context.Context, ss *mcp.ServerSession, params
 		}
 	}
 
+	// The per-(principal, event type) concurrent-stream cap (ROADMAP
+	// §7): every events/stream is a goroutine, a connection, and a
+	// 200ms tick loop, so live streams are bounded like every other
+	// per-request surface — a runaway guard sized far above honest
+	// use, never a quota that three streams on one type could hit
+	// (the spec exempts them). The refusal answers -32025 with the
+	// limit named, before the SSE opens; the slot frees on every exit
+	// path.
+	if !s.pushSlots.take(owner.ID, et.Name, s.opts.MaxPushStreams) {
+		return nil, errResourceExhausted("streams", s.opts.MaxPushStreams)
+	}
+	defer s.pushSlots.release(owner.ID, et.Name)
+
 	subID, hasSubID := mcp.RequestID(ctx)
 	send := func(method string, p mcp.Params) error {
 		if hasSubID {
