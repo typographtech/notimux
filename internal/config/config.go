@@ -57,6 +57,11 @@ type Config struct {
 	// SecretKeyFile holds the AES key; auto-generated (0600) on first
 	// use. Defaults to DBPath + ".key".
 	SecretKeyFile string
+
+	// FeedsEnabled serves per-stream RSS feeds at /feeds/{id}.rss
+	// (M7, ROADMAP §7). Default on; false removes the surface
+	// entirely — the route is never registered.
+	FeedsEnabled bool
 }
 
 // FromEnv loads configuration from NOTIMUX_* environment variables,
@@ -82,6 +87,10 @@ func FromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	feedsEnabled, err := envBool("FEEDS_ENABLED", true)
+	if err != nil {
+		return Config{}, err
+	}
 
 	c := Config{
 		Addr:              env("ADDR", ":8080"),
@@ -97,6 +106,7 @@ func FromEnv() (Config, error) {
 		MaxStreams:        maxStreams,
 		SecretKey:         env("SECRET_KEY", ""),
 		SecretKeyFile:     env("SECRET_KEY_FILE", env("DB", "notimux.db")+".key"),
+		FeedsEnabled:      feedsEnabled,
 	}
 
 	if maxBodyBytes <= 0 {
@@ -137,4 +147,17 @@ func envInt64(key string, def int64) (int64, error) {
 		return 0, fmt.Errorf("config: NOTIMUX_%s: %w", key, err)
 	}
 	return n, nil
+}
+
+// envBool parses a NOTIMUX_<key> boolean value, or def when unset.
+func envBool(key string, def bool) (bool, error) {
+	v, ok := os.LookupEnv("NOTIMUX_" + key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return false, fmt.Errorf("config: NOTIMUX_%s: %w", key, err)
+	}
+	return b, nil
 }

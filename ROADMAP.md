@@ -354,11 +354,26 @@ There are exactly **three credential domains**, one per layer:
  github:    shared HMAC secret      ntmx_ bearer tokens          MCP webhook-out:
  stripe:    provider's signing       (hashed at rest,            client-supplied whsec_
             secret                      constant-time compare)     per subscription
- swh:       whsec_                   registration + invite       RSS (later): unguessable
- generic:   optional shared token    stream ownership             capability feed URLs
- email-in:  SPF/DKIM + allowlists                                phone app (later):
- (later)    + rate/size limits (TBD)                               device tokens
+ swh:       whsec_                   registration + invite       RSS (v0.1): the stream
+ generic:   optional shared token    stream ownership             ID is the feed
+ email-in:  SPF/DKIM + allowlists                                credential — /feeds/{id}.rss
+ (later)    + rate/size limits (TBD)                               phone app (later):
+                                                                       device tokens
 ```
+
+
+**RSS feeds (v0.1, M7).** `/feeds/{streamID}.rss`, where the CSPRNG
+stream ID is the feed credential — the URL-as-credential family again:
+share the feed URL like a password. The feed renders envelope facts
+and recorded transport metadata only, never the Blob — a leaked feed
+URL yields "delivery arrived at 14:02", never payload content; the
+degraded path of §2 rule 5 is the security model. Revocation is
+`delete_stream` (recreate mints a new unguessable ID); there is no
+per-feed rotation in v0.1 — recorded honestly as a tracking issue,
+with the upgrade shape (a consumer-owned feed-token table: §3-legal,
+but a deliberate relaxation of M7's core-only import gate) for
+whoever asks first. `NOTIMUX_FEEDS_ENABLED=false` removes the surface
+entirely.
 
 **Ownership.** A stream is owned by one account, and **every token of that
 account has full stream access** — that is the multi-token answer for v1:
@@ -469,8 +484,9 @@ Config via env/flags: `NOTIMUX_ADDR`, `NOTIMUX_BASE_URL`, `NOTIMUX_DB`
 `NOTIMUX_JSDIR`, `NOTIMUX_INVITE_CODE`, `NOTIMUX_RETENTION_*`,
 `NOTIMUX_MAX_BODY_BYTES`, `NOTIMUX_SECRET_KEY` (base64, 32 bytes) or
 `NOTIMUX_SECRET_KEY_FILE` (auto-generated default `<db>.key`),
-heartbeat/retry knobs. TLS termination in front (caddy/nginx);
-webhook-out requires `https` callbacks regardless.
+`NOTIMUX_FEEDS_ENABLED` (default on; false removes the RSS surface
+entirely), heartbeat/retry knobs. TLS termination in front
+(caddy/nginx); webhook-out requires `https` callbacks regardless.
 
 **Pre-SaaS checklist:** replace the process-local registration limiter
 with a store-backed one (#1) — the one stateful exception to the

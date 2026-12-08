@@ -27,6 +27,15 @@ The load-bearing properties; full detail lives in [ROADMAP.md](ROADMAP.md):
   signatures with client-supplied per-subscription secrets; a verification
   handshake before delivery activates; SSRF countermeasures at delivery time
   (IP validation against special-purpose ranges, no redirects).
+- **RSS feeds (`/feeds/{streamID}.rss`, v0.1):** the unguessable stream ID
+  *is* the feed credential — the same URL-as-credential family as webhook
+  tokens, so the feed URL should be shared like a password. Feeds render
+  envelope facts and recorded transport metadata only; payloads are never
+  included, so a leaked feed URL reveals *that* deliveries arrived, never
+  *what* they contain. Revocation is `delete_stream` (recreating the
+  stream mints a new ID); there is deliberately no per-feed rotation in
+  v0.1. `NOTIMUX_FEEDS_ENABLED=false` removes the surface entirely — the
+  route is never registered.
 - **Event payloads are untrusted data throughout** (per the MCP Events
   spec): they are never parsed by the core, never rendered or executed
   server-side, and consumers treat them as tool-result-grade input.

@@ -25,6 +25,7 @@ import (
 	"github.com/typograph/notimux/internal/bus"
 	"github.com/typograph/notimux/internal/config"
 	notimuxmcp "github.com/typograph/notimux/internal/consumers/mcp"
+	"github.com/typograph/notimux/internal/consumers/rss"
 	"github.com/typograph/notimux/internal/ingest"
 	"github.com/typograph/notimux/internal/lifecycle"
 	"github.com/typograph/notimux/internal/store"
@@ -94,6 +95,7 @@ func serve(args []string) error {
 	natsURL := fs.String("nats-url", cfg.NATSURL, "external NATS URL; empty runs an embedded server")
 	jsDir := fs.String("jsdir", cfg.JSDir, "embedded JetStream storage directory")
 	invite := fs.String("invite-code", cfg.InviteCode, "registration invite code; empty means open registration")
+	feeds := fs.Bool("feeds", cfg.FeedsEnabled, "serve per-stream RSS feeds at /feeds/{id}.rss (default on)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -106,6 +108,7 @@ func serve(args []string) error {
 	}
 	cfg.Addr, cfg.BaseURL, cfg.DBPath = *addr, *baseURL, *dbPath
 	cfg.NATSURL, cfg.JSDir, cfg.InviteCode = *natsURL, *jsDir, *invite
+	cfg.FeedsEnabled = *feeds
 
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	slog.SetDefault(log)
@@ -203,6 +206,12 @@ func serve(args []string) error {
 	root := http.NewServeMux()
 	root.Handle("/mcp", mcpSrv.Handler())
 	root.Handle("/hooks/", hooks)
+	// The M7 seam proof's one registration site: the second consumer,
+	// wired to the same spine the MCP consumer reads, gated by the
+	// operator's defense-in-depth switch (default on).
+	if cfg.FeedsEnabled {
+		root.Handle("/feeds/", rss.Handler(rss.Options{Log: b}))
+	}
 	root.Handle("/", apiHandler)
 
 	httpSrv := &http.Server{
@@ -218,6 +227,7 @@ func serve(args []string) error {
 		"base_url", cfg.BaseURL,
 		"version", version,
 		"open_registration", cfg.InviteCode == "",
+		"feeds", cfg.FeedsEnabled,
 	)
 
 	select {

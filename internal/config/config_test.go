@@ -34,6 +34,9 @@ func TestFromEnvDefaults(t *testing.T) {
 	if c.SecretKey != "" || c.SecretKeyFile != "notimux.db.key" {
 		t.Fatalf("secret key defaults: %q, %q", c.SecretKey, c.SecretKeyFile)
 	}
+	if !c.FeedsEnabled {
+		t.Fatal("FeedsEnabled should default on — the feed is a feature, not an opt-in")
+	}
 }
 
 func TestFromEnvOverrides(t *testing.T) {
@@ -49,6 +52,7 @@ func TestFromEnvOverrides(t *testing.T) {
 	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "64")
 	t.Setenv("NOTIMUX_SECRET_KEY", "aGVsbG8=")
 	t.Setenv("NOTIMUX_SECRET_KEY_FILE", "/keys/notimux.key")
+	t.Setenv("NOTIMUX_FEEDS_ENABLED", "false")
 
 	c, err := FromEnv()
 	if err != nil {
@@ -56,6 +60,10 @@ func TestFromEnvOverrides(t *testing.T) {
 	}
 	if c.Addr != ":9999" {
 		t.Fatalf("Addr = %q", c.Addr)
+	}
+	// The defense-in-depth switch: feeds can be removed entirely.
+	if c.FeedsEnabled {
+		t.Fatal("FEEDS_ENABLED=false should disable feeds")
 	}
 	// A trailing slash is trimmed so webhook URL joining stays clean.
 	if c.BaseURL != "https://hooks.example.com" {
@@ -97,5 +105,11 @@ func TestFromEnvValidation(t *testing.T) {
 	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "-1")
 	if _, err := FromEnv(); err == nil {
 		t.Fatal("negative JS_MAX_STORE_MB should error")
+	}
+
+	t.Setenv("NOTIMUX_JS_MAX_STORE_MB", "64")
+	t.Setenv("NOTIMUX_FEEDS_ENABLED", "bogus")
+	if _, err := FromEnv(); err == nil {
+		t.Fatal("non-boolean FEEDS_ENABLED should error")
 	}
 }
