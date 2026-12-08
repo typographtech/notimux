@@ -476,6 +476,11 @@ webhook-out requires `https` callbacks regardless.
 with a store-backed one (#1) — the one stateful exception to the
 "stateless replicas" claim above.
 
+**Daemon contract (deploy hygiene):** SIGTERM must exit 0 within the
+graceful bound — long-lived SSE streams are dropped after it, never
+waited on; clients reconnect by design (issue
+[#4](https://github.com/typographtech/notimux/issues/4)).
+
 ---
 
 ## 10. Repository layout
@@ -566,6 +571,16 @@ record: docs/manual-tests/opencode-2.4.5-2026-12-07.md.
 - **Beta spec churn** (SEP-3415 went Final Nov 2026; most deployed clients
   predate Final): thin engine, conformance-gated, mcpkit + TS PR as
   spec-in-practice oracles, additive-only envelope evolution.
+- **Push idle cost (documented pre-alpha trade):** each `events/stream`
+  polls at 200 ms — consumer-churn reads plus a per-tick authz
+  re-check — measured at ≈350–400 concurrent streams per core,
+  ≈0.25 MB each (2026-12-08; ledger in
+  [#5](https://github.com/typographtech/notimux/issues/5)). The
+  per-principal stream cap bounds provocation; the long-poll
+  optimization is deferred behind a measured-need trigger and trades
+  revocation promptness and session-statelessness for ~50× capacity.
+  Variant B (idle-adaptive ticks) is rejected: it sells the 200 ms
+  delivery floor.
 - **Fork lifetime:** bounded by design with a two-stage exit; weekly rebase
   keeps drift a notification, not an incident.
 - **Solo-maintained references:** cribbed, never depended on.
