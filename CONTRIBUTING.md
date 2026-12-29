@@ -14,6 +14,47 @@ make test       # go test ./...
 make ci         # fmt-check + vet + test  (what CI runs)
 ```
 
+## Conformance suite
+
+`scripts/conformance/run.sh` runs the official SEP-3415 scenarios
+against a throwaway notimux built from the working tree. Nothing it
+does touches a dev instance; state lives in a temp dir.
+
+```sh
+CONFORMANCE_DIR=<suite checkout> scripts/conformance/run.sh
+```
+
+The suite is [conformance#521][521], branch `feat/events-conformance-suite`
+— check it out and run `npm install && npm run build` first (`dist/index.js`
+must exist).
+
+[521]: https://github.com/modelcontextprotocol/conformance/pull/521
+
+Dependencies: Go, node, curl, python3, and `cloudflared` on `PATH`.
+Without `cloudflared`, discovery/poll/push still grade and the webhook
+rows say why they were not graded.
+
+**VPN caveat.** `cloudflared` must reach Cloudflare's tunnel edge on
+UDP and TCP port 7844. Some VPN configurations block that even while
+ordinary HTTPS works. The script does not detect or work around a VPN;
+if a run reports that the tunnel name never appeared or never answered
+a probe, run it in whatever way your setup allows cloudflared's edge
+traffic through.
+
+**Known suite limit.** `events-webhook` has no callback-base variable
+the way `events-webhook-delivery` does: its callbacks deliberately
+default to `conformance.invalid`, and its `EVENTS_RECEIVER_CA_DIR`
+alternative runs the receiver on loopback — which a server enforcing
+the SSRF rules refuses unless it also exposes the suite's
+`events_conformance_allow_callback_origin` fixture. notimux does not, so
+those subscribe rows stay untestable; see the run records in
+[docs/conformance/](docs/conformance/) and
+[conformance#664](https://github.com/modelcontextprotocol/conformance/issues/664)
+for the full accounting.
+
+Run records — scores and failure taxonomy — live in
+[docs/conformance/](docs/conformance/).
+
 ## The rules that matter
 
 The architecture lives or dies by a small set of invariants, recorded in the

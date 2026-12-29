@@ -3,20 +3,22 @@
 # notimux. The server is built from the working tree; state lives in a
 # temp dir; nothing touches the dev instance.
 #
-# Prerequisites:
-#   CONFORMANCE_DIR — a checkout of the events conformance suite with
-#     `npm run build` done (dist/index.js present). The suites are open
-#     for review: modelcontextprotocol/conformance#521, branch
-#     panyam/feat/events-conformance-suite.
-#   node on PATH.
+# Prerequisites and the VPN caveat live in CONTRIBUTING.md ("Conformance
+# suite"). In short: node, curl, python3, cloudflared on PATH, and a
+# CONFORMANCE_DIR checkout of the events conformance suite with
+# `npm run build` done (modelcontextprotocol/conformance#521, branch
+# feat/events-conformance-suite).
 #
-# Local expectations (recorded, not hoped): discovery/poll/push grade
-# fully through the adapter proxy; webhook scenarios' SSRF-refusal rows
-# PASS (the guard refusing the harness's loopback callback is the
-# conformant posture — proven in the M6 smoke), and the rows that need
-# a server-reachable https callback report untestable naming that
-# prerequisite, because a loopback-hosted notimux has no public
-# callback to offer (delivery to 127.0.0.1 is blocked by design).
+# The script starts a cloudflared quick tunnel itself for the
+# events-webhook-delivery grade: notimux refuses loopback callbacks by
+# design, so the suite's receiver needs a public https address. The
+# tunnel is not declared ready until a request through the public URL
+# is answered locally. events-webhook has no callback-base variable at
+# all: its callbacks default to conformance.invalid (deliberately), and
+# its EVENTS_RECEIVER_CA_DIR alternative is a loopback receiver, which
+# the SSRF guard refuses unless the server also exposes the suite's
+# events_conformance_allow_callback_origin fixture. See the run records
+# in docs/conformance/ for the full accounting.
 set -euo pipefail
 
 : "${CONFORMANCE_DIR:?set CONFORMANCE_DIR to the built conformance suite checkout}"
@@ -25,7 +27,131 @@ command -v node >/dev/null || { echo "node is required" >&2; exit 2; }
 PORT=8098
 PROXY=9099
 WORK=$(mktemp -d /tmp/notimux-conf.XXXXXX)
-trap 'kill $SEED_PID $PROXY_PID $SERVER_PID 2>/dev/null || true; rm -rf "$WORK"' EXIT
+trap 'kill $SEED_PID $PROXY_PID $PROBE_PID $TUNNEL_PID $SERVER_PID 2>/dev/null || true; rm -rf "$WORK"' EXIT
+SEED_PID=
+PROXY_PID=
+PROBE_PID=
+TUNNEL_PID=
+SERVER_PID=
+
+CLOUDFLARED_BIN=$(command -v cloudflared || true)
+[ -n "$CLOUDFLARED_BIN" ] || CLOUDFLARED_BIN=$(ls /usr/bin/cloudflared /usr/local/bin/cloudflared 2>/dev/null | head -1 || true)
+
+# start_tunnel prints the public https URL of a cloudflared quick
+# tunnel aimed at the port the suite's receiver binds, and exports
+# EVENTS_WEBHOOK_CALLBACK_BASE and EVENTS_RECEIVER_PORT for the suite.
+# The URL is printed before the name exists in DNS, and a lookup made
+# in that window is cached as NXDOMAIN for 60 seconds — so the name is
+# not resolved through the system resolver until Cloudflare's own DNS
+# (over 443, off any negative cache) has published it. Readiness is the
+# round trip through the public URL: the probe listener must answer.
+# A missing cloudflared leaves the webhook rows untestable; a tunnel
+# that never becomes ready is a failed run, not a quiet undergrade.
+start_tunnel() {
+    local receiver_port tunnel_log url host doh published resolved probe_ok
+    receiver_port=$(python3 - <<'EOF'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+EOF
+)
+    tunnel_log="$WORK/cloudflared.log"
+    python3 - "$receiver_port" >"$WORK/probe.log" 2>&1 <<'EOF' &
+import http.server
+import sys
+
+
+class Probe(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b"ok"
+        self.send_response(200)
+        self.send_header("content-type", "text/plain")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Probe).serve_forever()
+EOF
+    PROBE_PID=$!
+    "$CLOUDFLARED_BIN" tunnel --url "http://127.0.0.1:$receiver_port" \
+        >"$tunnel_log" 2>&1 &
+    TUNNEL_PID=$!
+    for _ in $(seq 1 60); do
+        kill -0 "$TUNNEL_PID" 2>/dev/null || break
+        url=$(grep -om1 -E 'https://([a-z0-9-]+\.)+trycloudflare\.com' "$tunnel_log" || true)
+        [ -n "$url" ] && break
+        sleep 0.5
+    done
+    if [ -z "${url:-}" ]; then
+        echo "cloudflared never reported a trycloudflare URL; see $tunnel_log" >&2
+        exit 1
+    fi
+    host=${url#https://}
+
+    # Wait for Cloudflare to publish the name. Query over 443
+    # (DNS-over-HTTPS), never the system resolver — resolving before
+    # the record exists poisons the resolver's negative cache for a
+    # full minute.
+    published=0
+    for _ in $(seq 1 90); do
+        doh=$(curl -s --noproxy '*' --max-time 5 \
+            "https://cloudflare-dns.com/dns-query?name=$host&type=A" \
+            -H 'accept: application/dns-json' || true)
+        if [ -n "$doh" ] && printf '%s' "$doh" | grep -q '"Status":0' \
+            && printf '%s' "$doh" | grep -q '"Answer"'; then
+            published=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$published" != 1 ]; then
+        kill "$PROBE_PID" 2>/dev/null || true
+        wait "$PROBE_PID" 2>/dev/null || true
+        echo "tunnel name $host never appeared in Cloudflare DNS; see $tunnel_log" >&2
+        exit 1
+    fi
+
+    # The system resolver has not been asked about this name yet — the
+    # name is fresh, and nothing resolves it before the record exists —
+    # so there is no negative cache to flush.
+    resolved=0
+    for _ in $(seq 1 30); do
+        if [ -n "$(getent ahosts "$host" || true)" ]; then
+            resolved=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$resolved" != 1 ]; then
+        kill "$PROBE_PID" 2>/dev/null || true
+        wait "$PROBE_PID" 2>/dev/null || true
+        echo "the system resolver never returned an address for $host; see $tunnel_log" >&2
+        exit 1
+    fi
+    probe_ok=0
+    for _ in $(seq 1 15); do
+        if [ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 8 "$url/tunnel-ready" || true)" = "200" ]; then
+            probe_ok=1
+            break
+        fi
+        sleep 1
+    done
+    kill "$PROBE_PID" 2>/dev/null || true
+    wait "$PROBE_PID" 2>/dev/null || true
+    if [ "$probe_ok" != 1 ]; then
+        echo "tunnel $url never answered a probe within the timeout; see $tunnel_log" >&2
+        exit 1
+    fi
+    export EVENTS_WEBHOOK_CALLBACK_BASE="$url"
+    export EVENTS_RECEIVER_PORT="$receiver_port"
+    echo "tunnel ready: $url -> 127.0.0.1:$receiver_port"
+}
 
 # wait_healthy fails the run when the server never answers — a dead
 # throwaway is a failed run, not a quiet continue (#23's fold: the old
@@ -103,6 +229,13 @@ run_scenario events-discovery
 run_scenario events-poll
 run_scenario events-push --timeout 60000
 run_scenario events-webhook
+if [ -n "$CLOUDFLARED_BIN" ]; then
+    echo
+    echo "== starting cloudflared quick tunnel for the webhook receiver"
+    start_tunnel
+else
+    echo "cloudflared not found: webhook delivery rows will report untestable" >&2
+fi
 run_scenario events-webhook-delivery --timeout 180000
 
 echo
