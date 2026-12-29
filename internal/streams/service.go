@@ -31,8 +31,11 @@ var (
 	ErrRateLimited = errors.New("streams: too many stream mutations; slow down")
 	// ErrBadSource reports an unregistered source label.
 	ErrBadSource = errors.New("streams: unknown source")
-	// ErrInvalid reports a rejected set_stream_secret: empty secret, or
-	// a secret combined with accept_unauthenticated.
+	// ErrInvalid reports rejected client input. A stream name must be
+	// 1-64 characters. A secret must be non-empty unless
+	// accept_unauthenticated is set, at most 512 characters, and neither
+	// a secret nor allow_query_token may be combined with
+	// accept_unauthenticated.
 	ErrInvalid = errors.New("streams: invalid secret update")
 )
 
@@ -141,7 +144,7 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 	}
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > maxNameLen {
-		return Created{}, fmt.Errorf("streams: name must be 1-%d characters", maxNameLen)
+		return Created{}, fmt.Errorf("%w: name must be 1-%d characters", ErrInvalid, maxNameLen)
 	}
 	adapter, ok := s.opts.Registry.Get(source)
 	if !ok {
@@ -277,7 +280,7 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, 
 		return fmt.Errorf("%w: allow_query_token and accept_unauthenticated are mutually exclusive", ErrInvalid)
 	}
 	if len(req.Secret) > 512 {
-		return errors.New("streams: secret too long (max 512 characters)")
+		return fmt.Errorf("%w: secret too long (max 512 characters)", ErrInvalid)
 	}
 	st, err := s.owned(ctx, owner, id)
 	if err != nil {

@@ -388,6 +388,42 @@ func TestGenericQueryTokenOptInOverMCP(t *testing.T) {
 	}
 }
 
+// Invalid names and overlong secrets are tool parameter errors: the
+// client sees the validation message, not a protocol internal error.
+func TestInvalidStreamInputIsParameterError(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _ := newTestStack(t, Options{})
+	cs, _ := registerAndConnect(ctx, t, ts, st, "bad-input")
+
+	parameterError := func(what, tool string, args map[string]any, want string) {
+		t.Helper()
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
+		if err != nil {
+			t.Fatalf("%s: protocol error %v, want a parameter error", what, err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("%s: want a tool parameter error, got %+v", what, res)
+		}
+		if text := firstText(res); text != want {
+			t.Fatalf("%s: text = %q, want parameter error %q", what, text, want)
+		}
+	}
+
+	nameErr := "streams: invalid secret update: name must be 1-64 characters"
+	parameterError("empty name", "create_stream", map[string]any{"name": "", "source": "github"}, nameErr)
+	parameterError("overlong name", "create_stream", map[string]any{"name": strings.Repeat("n", 65), "source": "github"}, nameErr)
+
+	created := callTool(t, cs, "create_stream", map[string]any{"name": "ok", "source": "generic"})
+	id, _ := created["stream_id"].(string)
+	if id == "" {
+		t.Fatalf("create_stream: %v", created)
+	}
+	parameterError("overlong secret", "set_stream_secret", map[string]any{
+		"stream_id": id,
+		"secret":    strings.Repeat("s", 513),
+	}, "streams: invalid secret update: secret too long (max 512 characters)")
+}
+
 func TestPrincipalPaths(t *testing.T) {
 	// Every principal path is fail-closed: the context the middleware
 	// injects, the Extra.Header fallback, and neither. (External review of

@@ -245,13 +245,20 @@ func TestValidationAndSources(t *testing.T) {
 	svc, st, _ := testService(t, 20)
 	owner := account(t, st, "owner")
 
-	if _, err := svc.Create(ctx, owner, "", "github"); err == nil {
-		t.Fatal("empty name should fail")
+	if _, err := svc.Create(ctx, owner, "", "github"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty name: want ErrInvalid, got %v", err)
 	}
-	if _, err := svc.Create(ctx, owner, strings.Repeat("x", 65), "github"); err == nil {
-		t.Fatal("over-long name should fail")
+	if _, err := svc.Create(ctx, owner, strings.Repeat("x", 65), "github"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overlong name: want ErrInvalid, got %v", err)
 	}
-	_, err := svc.Create(ctx, owner, "s", "carrier-pigeon")
+	created, err := svc.Create(ctx, owner, "ok", "generic")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: strings.Repeat("s", 513)}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overlong secret: want ErrInvalid, got %v", err)
+	}
+	_, err = svc.Create(ctx, owner, "s", "carrier-pigeon")
 	if !errors.Is(err, ErrBadSource) {
 		t.Fatalf("unknown source: want ErrBadSource, got %v", err)
 	}
