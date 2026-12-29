@@ -208,6 +208,38 @@ func TestStreamCapConcurrent(t *testing.T) {
 	}
 }
 
+// failEnsureLog is a core.Log whose EnsureStream always fails. The
+// other methods delegate to Mem.
+type failEnsureLog struct {
+	*logtest.Mem
+	err error
+}
+
+func (f *failEnsureLog) EnsureStream(context.Context, string) error { return f.err }
+
+func TestCreateDeletesRowWhenEnsureStreamFails(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := testService(t, 20)
+	owner := account(t, st, "owner")
+	boom := errors.New("log unavailable")
+	svc.opts.Log = &failEnsureLog{Mem: logtest.NewMem(), err: boom}
+
+	_, err := svc.Create(ctx, owner, "hooks", "github")
+	if err != boom {
+		t.Fatalf("create: want the original error, got %v", err)
+	}
+	n, err := st.CountStreamsByOwner(ctx, owner.ID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("stream row survived EnsureStream failure: count = %d", n)
+	}
+	if items, err := st.ListStreamsByOwner(ctx, owner.ID); err != nil || len(items) != 0 {
+		t.Fatalf("list after failed create: %v, %v", items, err)
+	}
+}
+
 func TestValidationAndSources(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := testService(t, 20)

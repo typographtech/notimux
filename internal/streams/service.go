@@ -185,6 +185,7 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 		return Created{}, err
 	}
 	if err := s.opts.Log.EnsureStream(ctx, st.ID); err != nil {
+		_ = s.opts.Store.DeleteStream(ctx, owner.ID, st.ID)
 		return Created{}, err
 	}
 
