@@ -17,6 +17,7 @@ import (
 
 	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -31,9 +32,12 @@ var (
 	ErrRateLimited = errors.New("streams: too many stream mutations; slow down")
 	// ErrBadSource reports an unregistered source label.
 	ErrBadSource = errors.New("streams: unknown source")
-	// ErrInvalid reports a rejected set_stream_secret: empty secret, or
-	// a secret combined with accept_unauthenticated.
-	ErrInvalid = errors.New("streams: invalid secret update")
+	// ErrInvalid reports rejected client input. A stream name must be
+	// 1-64 characters. A secret must be non-empty unless
+	// accept_unauthenticated is set, at most 512 characters, and neither
+	// a secret nor allow_query_token may be combined with
+	// accept_unauthenticated.
+	ErrInvalid = errors.New("streams: invalid input")
 )
 
 // maxNameLen bounds stream names on both faces.
@@ -89,29 +93,72 @@ func New(opts Options) *Service {
 	return &Service{opts: opts, mutations: newAccountLimiters(mutationRate, mutationBurst)}
 }
 
-// accountLimiters rate-limits mutations per account. Process-local, like
-// the registration limiter (#1): single-node enforcement until a
-// store-backed limiter lands before multi-replica SaaS.
+// accountLimiters rate-limits mutations per account, one bucket per
+// account ID, capped against key spray. Process-local: each process
+// enforces its own buckets.
 type accountLimiters struct {
 	mu    sync.Mutex
 	m     map[string]*rate.Limiter
+	last  map[string]time.Time
 	rate  rate.Limit
 	burst int
+	// max, when set, overrides the production key cap. Tests use it.
+	max int
 }
 
 func newAccountLimiters(r rate.Limit, burst int) *accountLimiters {
-	return &accountLimiters{m: make(map[string]*rate.Limiter), rate: r, burst: burst}
+	return &accountLimiters{
+		m:     make(map[string]*rate.Limiter),
+		last:  make(map[string]time.Time),
+		rate:  r,
+		burst: burst,
+	}
 }
+
+// staleAccountAfter is when an idle account limiter may be forgotten.
+// It exceeds the time a full burst takes to refill at mutationRate, so
+// a forgotten bucket has already refilled.
+const staleAccountAfter = time.Hour
 
 func (l *accountLimiters) Allow(accountID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// Only idle buckets are forgotten. Resetting the map would drop
+	// every account's bucket, including keys still under their rate.
+	if len(l.m) >= l.maxKeys()/2 {
+		l.pruneIdle()
+	}
+
 	lim, ok := l.m[accountID]
 	if !ok {
+		if len(l.m) >= l.maxKeys() {
+			l.pruneIdle()
+		}
+		if len(l.m) >= l.maxKeys() {
+			return false
+		}
 		lim = rate.NewLimiter(l.rate, l.burst)
 		l.m[accountID] = lim
 	}
+	l.last[accountID] = time.Now()
 	return lim.Allow()
+}
+
+func (l *accountLimiters) maxKeys() int {
+	if l.max > 0 {
+		return l.max
+	}
+	return peer.MaxLimiterKeys
+}
+
+func (l *accountLimiters) pruneIdle() {
+	for k := range l.m {
+		if time.Since(l.last[k]) > staleAccountAfter {
+			delete(l.m, k)
+			delete(l.last, k)
+		}
+	}
 }
 
 // allowMutation gates a mutating service call per account.
@@ -141,7 +188,7 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 	}
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > maxNameLen {
-		return Created{}, fmt.Errorf("streams: name must be 1-%d characters", maxNameLen)
+		return Created{}, fmt.Errorf("%w: name must be 1-%d characters", ErrInvalid, maxNameLen)
 	}
 	adapter, ok := s.opts.Registry.Get(source)
 	if !ok {
@@ -185,6 +232,7 @@ func (s *Service) Create(ctx context.Context, owner core.Account, name, source s
 		return Created{}, err
 	}
 	if err := s.opts.Log.EnsureStream(ctx, st.ID); err != nil {
+		_ = s.opts.Store.DeleteStream(ctx, owner.ID, st.ID)
 		return Created{}, err
 	}
 
@@ -276,7 +324,7 @@ func (s *Service) SetSecret(ctx context.Context, owner core.Account, id string, 
 		return fmt.Errorf("%w: allow_query_token and accept_unauthenticated are mutually exclusive", ErrInvalid)
 	}
 	if len(req.Secret) > 512 {
-		return errors.New("streams: secret too long (max 512 characters)")
+		return fmt.Errorf("%w: secret too long (max 512 characters)", ErrInvalid)
 	}
 	st, err := s.owned(ctx, owner, id)
 	if err != nil {

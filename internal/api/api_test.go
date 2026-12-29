@@ -502,6 +502,42 @@ func TestStreamRoutesParity(t *testing.T) {
 	}
 }
 
+func TestInvalidStreamInputIsBadRequest(t *testing.T) {
+	h := newTestServer(t, "")
+	_, _, token := register(t, h, "bad-input", "")
+
+	badRequest := func(what string, w *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400; body %s", what, w.Code, w.Body.String())
+		}
+		if strings.Contains(w.Body.String(), "internal error") || !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("%s: body = %s, want a client error containing %q", what, w.Body.String(), want)
+		}
+	}
+
+	badRequest("empty name", authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"","source":"github"}`), "name must be")
+	badRequest("overlong name", authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"`+strings.Repeat("n", 65)+`","source":"github"}`), "name must be")
+
+	w := authed(t, h, http.MethodPost, "/v1/streams", token, `{"name":"ok","source":"generic"}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		Stream struct {
+			StreamID string `json:"stream_id"`
+		} `json:"stream"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.Stream.StreamID == "" {
+		t.Fatalf("create body: %s", w.Body.String())
+	}
+	secretBody, err := json.Marshal(map[string]string{"secret": strings.Repeat("s", 513)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badRequest("overlong secret", authed(t, h, http.MethodPost, "/v1/streams/"+created.Stream.StreamID+"/secret", token, string(secretBody)), "secret too long")
+}
+
 func TestStreamOwnershipAcrossAccounts(t *testing.T) {
 	h := newTestServer(t, "")
 	_, _, alice := register(t, h, "alice", "")

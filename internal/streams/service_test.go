@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/ingest"
@@ -208,23 +210,89 @@ func TestStreamCapConcurrent(t *testing.T) {
 	}
 }
 
+// failEnsureLog is a core.Log whose EnsureStream always fails. The
+// other methods delegate to Mem.
+type failEnsureLog struct {
+	*logtest.Mem
+	err error
+}
+
+func (f *failEnsureLog) EnsureStream(context.Context, string) error { return f.err }
+
+func TestCreateDeletesRowWhenEnsureStreamFails(t *testing.T) {
+	ctx := context.Background()
+	svc, st, _ := testService(t, 20)
+	owner := account(t, st, "owner")
+	boom := errors.New("log unavailable")
+	svc.opts.Log = &failEnsureLog{Mem: logtest.NewMem(), err: boom}
+
+	_, err := svc.Create(ctx, owner, "hooks", "github")
+	if err != boom {
+		t.Fatalf("create: want the original error, got %v", err)
+	}
+	n, err := st.CountStreamsByOwner(ctx, owner.ID)
+	if err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("stream row survived EnsureStream failure: count = %d", n)
+	}
+	if items, err := st.ListStreamsByOwner(ctx, owner.ID); err != nil || len(items) != 0 {
+		t.Fatalf("list after failed create: %v, %v", items, err)
+	}
+}
+
 func TestValidationAndSources(t *testing.T) {
 	ctx := context.Background()
 	svc, st, _ := testService(t, 20)
 	owner := account(t, st, "owner")
 
-	if _, err := svc.Create(ctx, owner, "", "github"); err == nil {
-		t.Fatal("empty name should fail")
+	if _, err := svc.Create(ctx, owner, "", "github"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("empty name: want ErrInvalid, got %v", err)
 	}
-	if _, err := svc.Create(ctx, owner, strings.Repeat("x", 65), "github"); err == nil {
-		t.Fatal("over-long name should fail")
+	if _, err := svc.Create(ctx, owner, strings.Repeat("x", 65), "github"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overlong name: want ErrInvalid, got %v", err)
 	}
-	_, err := svc.Create(ctx, owner, "s", "carrier-pigeon")
+	created, err := svc.Create(ctx, owner, "ok", "generic")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := svc.SetSecret(ctx, owner, created.Stream.ID, SetSecretRequest{Secret: strings.Repeat("s", 513)}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("overlong secret: want ErrInvalid, got %v", err)
+	}
+	_, err = svc.Create(ctx, owner, "s", "carrier-pigeon")
 	if !errors.Is(err, ErrBadSource) {
 		t.Fatalf("unknown source: want ErrBadSource, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "github") {
 		t.Fatalf("error should list valid sources: %v", err)
+	}
+}
+
+// A new key at the cap is refused. An idle key is forgotten to make
+// room; a recently used key keeps its bucket and still passes.
+func TestAccountLimiterCap(t *testing.T) {
+	l := newAccountLimiters(rate.Inf, 1)
+	l.max = 2
+	if !l.Allow("recent") || !l.Allow("idle") {
+		t.Fatal("seed keys")
+	}
+	recent := l.m["recent"]
+	if l.Allow("blocked") {
+		t.Fatal("new key at cap should be refused")
+	}
+	if l.m["recent"] != recent || !l.Allow("recent") {
+		t.Fatal("existing key under its rate should keep passing")
+	}
+	l.last["idle"] = time.Now().Add(-2 * staleAccountAfter)
+	if !l.Allow("fresh") {
+		t.Fatal("idle entry should be forgotten to make room")
+	}
+	if _, ok := l.m["idle"]; ok {
+		t.Fatal("idle entry was not forgotten")
+	}
+	if l.m["recent"] != recent || !l.Allow("recent") {
+		t.Fatal("recently used key should survive the sweep and still pass")
 	}
 }
 
