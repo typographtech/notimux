@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -74,6 +75,59 @@ func TestGitHubVerify(t *testing.T) {
 	}
 	if _, hasSig := meta["X-Hub-Signature-256"]; hasSig {
 		t.Fatal("Meta must never record the credential-derived signature")
+	}
+}
+
+// TestGitHubVerifyRequiresPrefix rejects a correct HMAC that lacks the
+// sha256= prefix, and still accepts a prefixed signature, including
+// one signed with the previous secret during rotation grace.
+func TestGitHubVerifyRequiresPrefix(t *testing.T) {
+	ctx := context.Background()
+	body := []byte(`{"action":"opened"}`)
+	secret := "sekrit"
+	cfg, d := githubDelivery(secret, body)
+
+	if err := (GitHubAdapter{}).Verify(ctx, cfg, d); err != nil {
+		t.Fatalf("prefixed signature rejected: %v", err)
+	}
+
+	bare := d
+	bare.Header = d.Header.Clone()
+	bare.Header.Set("X-Hub-Signature-256", hexHMAC(secret, body))
+	if err := (GitHubAdapter{}).Verify(ctx, cfg, bare); err == nil || !errors.Is(err, ErrBadDelivery) ||
+		!strings.Contains(err.Error(), "sha256=") {
+		t.Fatalf("correct HMAC without sha256= prefix: err = %v, want ErrBadDelivery naming the required form", err)
+	}
+
+	oldSecret, newSecret := "old-sekret", "new-sekret"
+	grace, err := json.Marshal(githubConfig{
+		Secret:      newSecret,
+		PrevSecret:  oldSecret,
+		PrevExpires: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("marshal grace config: %v", err)
+	}
+	prefixedPrev := Delivery{
+		Header: http.Header{"X-Hub-Signature-256": {"sha256=" + hexHMAC(oldSecret, body)}},
+		Body:   body,
+	}
+	if err := (GitHubAdapter{}).Verify(ctx, grace, prefixedPrev); err != nil {
+		t.Fatalf("prefixed previous secret should pass within the grace window: %v", err)
+	}
+	prefixedCurrent := Delivery{
+		Header: http.Header{"X-Hub-Signature-256": {"sha256=" + hexHMAC(newSecret, body)}},
+		Body:   body,
+	}
+	if err := (GitHubAdapter{}).Verify(ctx, grace, prefixedCurrent); err != nil {
+		t.Fatalf("prefixed current secret should pass during rotation grace: %v", err)
+	}
+	barePrev := Delivery{
+		Header: http.Header{"X-Hub-Signature-256": {hexHMAC(oldSecret, body)}},
+		Body:   body,
+	}
+	if err := (GitHubAdapter{}).Verify(ctx, grace, barePrev); err == nil || !errors.Is(err, ErrBadDelivery) {
+		t.Fatalf("correct HMAC without sha256= prefix during rotation grace: err = %v, want ErrBadDelivery", err)
 	}
 }
 

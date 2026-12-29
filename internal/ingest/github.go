@@ -86,17 +86,23 @@ func (a GitHubAdapter) Status(raw json.RawMessage) (map[string]any, error) {
 	return st, nil
 }
 
-// Verify checks X-Hub-Signature-256 (HMAC-SHA256 over the raw body,
-// hex-encoded after the "sha256=" prefix). Within the rotation grace
-// window, the previous secret is also accepted.
+// Verify checks X-Hub-Signature-256. The header must begin with the
+// "sha256=" prefix; the remainder is the hex HMAC-SHA256 of the raw
+// body, compared in constant time. A header without that prefix is
+// rejected before any HMAC compare. Within the rotation grace window,
+// the previous secret is also accepted.
 func (a GitHubAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery) error {
 	cfg, err := decodeConfig[githubConfig](raw)
 	if err != nil {
 		return err
 	}
-	sig := strings.TrimPrefix(d.Header.Get("X-Hub-Signature-256"), "sha256=")
-	if sig == "" {
+	header := d.Header.Get("X-Hub-Signature-256")
+	if header == "" {
 		return fmt.Errorf("%w: missing X-Hub-Signature-256", ErrBadDelivery)
+	}
+	sig, ok := strings.CutPrefix(header, "sha256=")
+	if !ok || sig == "" {
+		return fmt.Errorf("%w: X-Hub-Signature-256 must be sha256= followed by the hex digest", ErrBadDelivery)
 	}
 	if verifyHexHMAC(cfg.Secret, d.Body, sig) {
 		return nil
