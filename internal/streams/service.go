@@ -37,7 +37,7 @@ var (
 	// accept_unauthenticated is set, at most 512 characters, and neither
 	// a secret nor allow_query_token may be combined with
 	// accept_unauthenticated.
-	ErrInvalid = errors.New("streams: invalid secret update")
+	ErrInvalid = errors.New("streams: invalid input")
 )
 
 // maxNameLen bounds stream names on both faces.

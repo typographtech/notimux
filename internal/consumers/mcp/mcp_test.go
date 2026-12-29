@@ -409,7 +409,7 @@ func TestInvalidStreamInputIsParameterError(t *testing.T) {
 		}
 	}
 
-	nameErr := "streams: invalid secret update: name must be 1-64 characters"
+	nameErr := "streams: invalid input: name must be 1-64 characters"
 	parameterError("empty name", "create_stream", map[string]any{"name": "", "source": "github"}, nameErr)
 	parameterError("overlong name", "create_stream", map[string]any{"name": strings.Repeat("n", 65), "source": "github"}, nameErr)
 
@@ -421,7 +421,7 @@ func TestInvalidStreamInputIsParameterError(t *testing.T) {
 	parameterError("overlong secret", "set_stream_secret", map[string]any{
 		"stream_id": id,
 		"secret":    strings.Repeat("s", 513),
-	}, "streams: invalid secret update: secret too long (max 512 characters)")
+	}, "streams: invalid input: secret too long (max 512 characters)")
 }
 
 func TestPrincipalPaths(t *testing.T) {
