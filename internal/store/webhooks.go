@@ -210,12 +210,16 @@ func (s *Store) UpsertWebhookSubscription(ctx context.Context, sub *WebhookSubsc
 	return nil
 }
 
-// GetWebhookSubscription fetches a subscription by id.
+// GetWebhookSubscription fetches a subscription by id. The signing
+// secret is opened; a secret that will not open is an error. Callers
+// that must succeed anyway use the metadata reads.
 func (s *Store) GetWebhookSubscription(ctx context.Context, id string) (WebhookSubscription, error) {
 	return s.queryWebhookSubscription(ctx, webhookCols+` WHERE id = ?`, id)
 }
 
 // GetWebhookSubscriptionByKey resolves the subscription identity key.
+// The signing secret is opened; a secret that will not open is an
+// error. Subscribe's refresh check depends on that refusal.
 func (s *Store) GetWebhookSubscriptionByKey(ctx context.Context, owner, url, eventName, arguments string) (WebhookSubscription, error) {
 	return s.queryWebhookSubscription(ctx, webhookCols+`
 		WHERE owner_account = ? AND url = ? AND event_name = ? AND arguments = ?`,
@@ -223,17 +227,64 @@ func (s *Store) GetWebhookSubscriptionByKey(ctx context.Context, owner, url, eve
 	)
 }
 
-// ListWebhookSubscriptions returns every non-pending subscription — the
-// engine pass splits active from expired and sweeps the difference.
+// ListWebhookSubscriptions returns every non-pending subscription with
+// its signing secret opened. A secret that will not open fails the
+// list. The delivery pass must not use this list: one unreadable row
+// would drop every other subscription. The pass uses ListWebhookPassRows.
 func (s *Store) ListWebhookSubscriptions(ctx context.Context) ([]WebhookSubscription, error) {
 	return s.queryWebhookSubscriptions(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
 }
 
+// WebhookPassRows is one delivery pass's view of non-pending
+// subscriptions. Opened rows have plaintext signing secrets.
+// Unreadable rows carry identity and expiry only — Secret and
+// PrevSecret are empty — and must not be signed.
+type WebhookPassRows struct {
+	Opened     []WebhookSubscription
+	Unreadable []WebhookSubscription
+}
+
+// ListWebhookPassRows returns every non-pending subscription. A row
+// whose stored secret will not open is Unreadable and does not fail
+// the list; the previous secret is part of that open, so a failure
+// there does not yield a row the caller may sign. Legacy seals on
+// opened rows are re-sealed after the read.
+func (s *Store) ListWebhookPassRows(ctx context.Context) (WebhookPassRows, error) {
+	subs, err := s.queryWebhookSubscriptionRows(ctx, webhookCols+` WHERE status <> ?`, WebhookSubPending)
+	if err != nil {
+		return WebhookPassRows{}, err
+	}
+	var out WebhookPassRows
+	type pendingReseal struct {
+		subID   string
+		reseals []secretReseal
+	}
+	var pending []pendingReseal
+	for i := range subs {
+		sub := subs[i]
+		reseals, uerr := s.unsealWebhookSecret(&sub)
+		if uerr != nil {
+			clearWebhookSecrets(&sub)
+			out.Unreadable = append(out.Unreadable, sub)
+			continue
+		}
+		if len(reseals) > 0 {
+			pending = append(pending, pendingReseal{sub.ID, reseals})
+		}
+		out.Opened = append(out.Opened, sub)
+	}
+	for _, p := range pending {
+		s.flushSecretReseals(ctx, p.subID, p.reseals)
+	}
+	return out, nil
+}
+
 // ListWebhookSubscriptionsByOwner returns one account's grants, oldest
-// first. The signing secret is on the struct for store callers; faces
-// that list grants must not return it.
+// first. It does not open signing secrets: a row whose secret will not
+// open is still listed, and Secret and PrevSecret are empty. Faces
+// that list grants must not return a secret.
 func (s *Store) ListWebhookSubscriptionsByOwner(ctx context.Context, owner string) ([]WebhookSubscription, error) {
-	return s.queryWebhookSubscriptions(ctx, webhookCols+`
+	return s.listWebhookSubscriptionRows(ctx, webhookCols+`
 		WHERE owner_account = ? ORDER BY created_at, id`, owner)
 }
 
@@ -258,13 +309,13 @@ func (s *Store) CountWebhookSubscriptionsByOwner(ctx context.Context, owner stri
 
 // ListStalePendingWebhookSubscriptions returns pending rows not
 // refreshed since cutoff — crash leftovers from interrupted verification
-// handshakes. The filter is `updated_at`, deliberately: the idempotent
-// upsert keeps a renewal's original `created_at`, so a live re-subscribe
-// of an old grant (the >24h verification-cache-miss case) has a stale
-// `created_at` with a fresh `updated_at` — filtering on `created_at`
-// let the engine's 500ms sweep delete such rows mid-handshake.
+// handshakes. The filter is updated_at: a renewal keeps the original
+// created_at, and a created_at filter would delete a live re-subscribe
+// mid-handshake. The read does not open signing secrets; Secret and
+// PrevSecret are empty, so a secret that will not open cannot keep the
+// row past the cutoff.
 func (s *Store) ListStalePendingWebhookSubscriptions(ctx context.Context, cutoff time.Time) ([]WebhookSubscription, error) {
-	return s.queryWebhookSubscriptions(ctx, webhookCols+`
+	return s.listWebhookSubscriptionRows(ctx, webhookCols+`
 		WHERE status = ? AND updated_at < ?`, WebhookSubPending, formatTime(cutoff))
 }
 
@@ -315,9 +366,10 @@ func (s *Store) MarkWebhookError(ctx context.Context, id, category string, at ti
 // DeleteWebhookSubscriptionForOwner removes a subscription if it
 // belongs to owner. A foreign or missing id is ErrNotFound — callers
 // cannot tell them apart. The deleted row is returned so the caller
-// can drop the delivery consumer.
+// can drop the delivery consumer. The lookup does not open the signing
+// secret; Secret and PrevSecret on the result are empty.
 func (s *Store) DeleteWebhookSubscriptionForOwner(ctx context.Context, owner, id string) (WebhookSubscription, error) {
-	sub, err := s.GetWebhookSubscription(ctx, id)
+	sub, err := s.webhookSubscriptionRow(ctx, webhookCols+` WHERE id = ?`, id)
 	if err != nil {
 		return WebhookSubscription{}, err
 	}
@@ -392,10 +444,15 @@ func (s *Store) DeleteWebhookSubscriptionIfLapsed(ctx context.Context, id string
 }
 
 // DeleteWebhookSubscriptionByKey resolves the identity key and removes
-// it, returning the deleted row — the engine needs its stream and id
-// for queue teardown. ErrNotFound when no subscription matches.
+// it, returning the deleted row. The caller needs its stream and id
+// for queue teardown. ErrNotFound when no subscription matches. The
+// lookup does not open the signing secret; Secret and PrevSecret on
+// the result are empty.
 func (s *Store) DeleteWebhookSubscriptionByKey(ctx context.Context, owner, url, eventName, arguments string) (WebhookSubscription, error) {
-	sub, err := s.GetWebhookSubscriptionByKey(ctx, owner, url, eventName, arguments)
+	sub, err := s.webhookSubscriptionRow(ctx, webhookCols+`
+		WHERE owner_account = ? AND url = ? AND event_name = ? AND arguments = ?`,
+		owner, url, eventName, arguments,
+	)
 	if err != nil {
 		return WebhookSubscription{}, err
 	}
@@ -515,40 +572,83 @@ func (s *Store) queryWebhookSubscription(ctx context.Context, query string, args
 }
 
 func (s *Store) queryWebhookSubscriptions(ctx context.Context, query string, args ...any) ([]WebhookSubscription, error) {
+	subs, err := s.queryWebhookSubscriptionRows(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	// Legacy re-seals flush only after the read cursor has closed —
+	// never write through an open scan.
+	type pendingReseal struct {
+		subID   string
+		reseals []secretReseal
+	}
+	var pending []pendingReseal
+	for i := range subs {
+		reseals, err := s.unsealWebhookSecret(&subs[i])
+		if err != nil {
+			return nil, err
+		}
+		if len(reseals) > 0 {
+			pending = append(pending, pendingReseal{subs[i].ID, reseals})
+		}
+	}
+	for _, p := range pending {
+		s.flushSecretReseals(ctx, p.subID, p.reseals)
+	}
+	return subs, nil
+}
+
+// queryWebhookSubscriptionRows scans the query and closes the cursor
+// before returning. Secrets stay sealed. A caller that re-seals must
+// flush only after this returns.
+func (s *Store) queryWebhookSubscriptionRows(ctx context.Context, query string, args ...any) ([]WebhookSubscription, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("store: query webhook subscriptions: %w", err)
 	}
 	defer rows.Close()
 	var subs []WebhookSubscription
-	// Legacy re-seals queue up here and flush only after the read
-	// cursor closes — never write through an open scan.
-	type pendingReseal struct {
-		subID   string
-		reseals []secretReseal
-	}
-	var pending []pendingReseal
 	for rows.Next() {
 		sub, err := scanWebhookSubscription(rows)
 		if err != nil {
 			return nil, err
-		}
-		reseals, err := s.unsealWebhookSecret(&sub)
-		if err != nil {
-			return nil, err
-		}
-		if len(reseals) > 0 {
-			pending = append(pending, pendingReseal{sub.ID, reseals})
 		}
 		subs = append(subs, sub)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	for _, p := range pending {
-		s.flushSecretReseals(ctx, p.subID, p.reseals)
+	return subs, nil
+}
+
+// listWebhookSubscriptionRows is the metadata scan: identity, lease,
+// and status, with signing secrets cleared so a sealed blob cannot be
+// signed and an unreadable secret cannot fail the read.
+func (s *Store) listWebhookSubscriptionRows(ctx context.Context, query string, args ...any) ([]WebhookSubscription, error) {
+	subs, err := s.queryWebhookSubscriptionRows(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	for i := range subs {
+		clearWebhookSecrets(&subs[i])
 	}
 	return subs, nil
+}
+
+// webhookSubscriptionRow reads one subscription without opening its
+// signing secret. Secret and PrevSecret are empty.
+func (s *Store) webhookSubscriptionRow(ctx context.Context, query string, args ...any) (WebhookSubscription, error) {
+	sub, err := scanWebhookSubscription(s.db.QueryRowContext(ctx, query, args...))
+	if err != nil {
+		return WebhookSubscription{}, err
+	}
+	clearWebhookSecrets(&sub)
+	return sub, nil
+}
+
+func clearWebhookSecrets(sub *WebhookSubscription) {
+	sub.Secret = ""
+	sub.PrevSecret = ""
 }
 
 // secretReseal is one pending in-place legacy migration: column's old

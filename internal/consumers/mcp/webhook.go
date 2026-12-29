@@ -151,6 +151,11 @@ type webhookEngine struct {
 	// cursors).
 	lastSeq map[string]int64
 
+	// unreadableSeen holds subscription ids already logged because
+	// their secret will not open. The pass must not log the same row
+	// on every tick. A later open or delete removes the id.
+	unreadableSeen map[string]struct{}
+
 	// jobs feeds the POST pool (issue #13). Unbuffered by design: the
 	// in-flight callback count is deliveryWorkers, exactly.
 	jobs chan deliveryJob
@@ -265,7 +270,10 @@ func (e *webhookEngine) dispatch(ctx context.Context, job deliveryJob) {
 }
 
 // pass sweeps crash leftovers, expires grants, and delivers what is
-// due for every active subscription.
+// due for every active subscription whose secret opens. A row whose
+// secret will not open is not signed. It is logged once per process
+// and still swept from its expiry, so the row and its queue cannot
+// outlive the grace window.
 func (e *webhookEngine) pass(ctx context.Context) {
 	now := time.Now()
 
@@ -287,39 +295,29 @@ func (e *webhookEngine) pass(ctx context.Context) {
 		}
 	}
 
-	subs, err := e.s.opts.Store.ListWebhookSubscriptions(ctx)
+	rows, err := e.s.opts.Store.ListWebhookPassRows(ctx)
 	if err != nil {
 		e.s.opts.Logger.Warn("webhook engine pass failed", "error", err.Error())
 		return
 	}
-	for _, sub := range subs {
+	for _, sub := range rows.Opened {
+		delete(e.unreadableSeen, sub.ID)
+	}
+	for _, sub := range rows.Unreadable {
+		e.noteUnreadable(sub)
+	}
+	for _, sub := range rows.Unreadable {
 		if ctx.Err() != nil {
 			return
 		}
-		// An expired grant is a lapsed lease, not deletion (SEP-3415):
-		// suspended — the client missed its refreshBefore, a refresh
-		// reactivates with pending intact — and GC'd only once the
-		// lease is this far lapsed. The delete is conditional, the
-		// lesson the pending sweep already learned (#41): a refresh
-		// can rewrite this row with a future expiry between the
-		// list's selection and the delete — one statement re-checks
-		// the lease under the write lock, and the reactivated grant
-		// survives. On the miss the queue state stays: a consumer
-		// stranded against a deleted row is the leak teardown's
-		// comment already prices; a consumer removed from a live
-		// grant is the bug.
-		if !sub.ExpiresAt.After(now) {
-			if now.After(sub.ExpiresAt.Add(expiryGrace)) {
-				if derr := e.s.opts.Store.DeleteWebhookSubscriptionIfLapsed(ctx, sub.ID, now.Add(-expiryGrace)); derr == nil {
-					_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
-					delete(e.lastSeq, sub.ID)
-					e.s.opts.Logger.Info("webhook subscription expired and swept",
-						"subscription_id", sub.ID, "stream_id", sub.StreamID)
-				} else {
-					e.s.opts.Logger.Info("lapsed grant refreshed mid-sweep",
-						"subscription_id", sub.ID, "stream_id", sub.StreamID)
-				}
-			}
+		// Identity and expiry only. Never deliver, never sign.
+		e.sweepExpired(ctx, sub, now)
+	}
+	for _, sub := range rows.Opened {
+		if ctx.Err() != nil {
+			return
+		}
+		if e.sweepExpired(ctx, sub, now) {
 			continue
 		}
 		// Delivery-time authorization — the same bar poll and push
@@ -332,6 +330,47 @@ func (e *webhookEngine) pass(ctx context.Context) {
 		}
 		e.deliver(ctx, sub)
 	}
+}
+
+// sweepExpired reports whether sub's lease has lapsed. A lapsed lease
+// is suspended, not deleted: pending stays, and a refresh reactivates
+// it. Only a lease past the grace window is removed, and only when the
+// expiry still holds at the delete — a refresh that rewrote it keeps
+// the row and its queue. The queue is removed only when the delete lands.
+func (e *webhookEngine) sweepExpired(ctx context.Context, sub store.WebhookSubscription, now time.Time) bool {
+	if sub.ExpiresAt.After(now) {
+		return false
+	}
+	if now.After(sub.ExpiresAt.Add(expiryGrace)) {
+		if derr := e.s.opts.Store.DeleteWebhookSubscriptionIfLapsed(ctx, sub.ID, now.Add(-expiryGrace)); derr == nil {
+			_ = e.queue.Remove(ctx, sub.StreamID, sub.ID)
+			delete(e.lastSeq, sub.ID)
+			delete(e.unreadableSeen, sub.ID)
+			e.s.opts.Logger.Info("webhook subscription expired and swept",
+				"subscription_id", sub.ID, "stream_id", sub.StreamID)
+		} else {
+			e.s.opts.Logger.Info("lapsed grant refreshed mid-sweep",
+				"subscription_id", sub.ID, "stream_id", sub.StreamID)
+		}
+	}
+	return true
+}
+
+// noteUnreadable logs a row whose secret will not open, once per
+// process. The pass runs on a fixed tick; a repeat must not log again.
+func (e *webhookEngine) noteUnreadable(sub store.WebhookSubscription) {
+	if e.unreadableSeen == nil {
+		e.unreadableSeen = make(map[string]struct{})
+	}
+	if _, ok := e.unreadableSeen[sub.ID]; ok {
+		return
+	}
+	e.unreadableSeen[sub.ID] = struct{}{}
+	e.s.opts.Logger.Error("webhook subscription secret will not open",
+		"subscription_id", sub.ID,
+		"stream_id", sub.StreamID,
+		"owner_account", sub.OwnerAccount,
+	)
 }
 
 // deliver runs one batch for one subscription.
