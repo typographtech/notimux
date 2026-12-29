@@ -94,8 +94,9 @@ func TestGitHubVerifyRequiresPrefix(t *testing.T) {
 	bare := d
 	bare.Header = d.Header.Clone()
 	bare.Header.Set("X-Hub-Signature-256", hexHMAC(secret, body))
-	if err := (GitHubAdapter{}).Verify(ctx, cfg, bare); err == nil || !errors.Is(err, ErrBadDelivery) {
-		t.Fatalf("correct HMAC without sha256= prefix: err = %v, want ErrBadDelivery", err)
+	if err := (GitHubAdapter{}).Verify(ctx, cfg, bare); err == nil || !errors.Is(err, ErrBadDelivery) ||
+		!strings.Contains(err.Error(), "sha256=") {
+		t.Fatalf("correct HMAC without sha256= prefix: err = %v, want ErrBadDelivery naming the required form", err)
 	}
 
 	oldSecret, newSecret := "old-sekret", "new-sekret"

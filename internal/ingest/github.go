@@ -96,9 +96,13 @@ func (a GitHubAdapter) Verify(_ context.Context, raw json.RawMessage, d Delivery
 	if err != nil {
 		return err
 	}
-	sig, ok := strings.CutPrefix(d.Header.Get("X-Hub-Signature-256"), "sha256=")
-	if !ok || sig == "" {
+	header := d.Header.Get("X-Hub-Signature-256")
+	if header == "" {
 		return fmt.Errorf("%w: missing X-Hub-Signature-256", ErrBadDelivery)
+	}
+	sig, ok := strings.CutPrefix(header, "sha256=")
+	if !ok || sig == "" {
+		return fmt.Errorf("%w: X-Hub-Signature-256 must be sha256= followed by the hex digest", ErrBadDelivery)
 	}
 	if verifyHexHMAC(cfg.Secret, d.Body, sig) {
 		return nil
