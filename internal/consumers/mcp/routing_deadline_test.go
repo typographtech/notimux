@@ -114,3 +114,89 @@ func TestRoutingGuardStreamSurvivesBodyDeadline(t *testing.T) {
 		t.Fatalf("eventId = %q, want evt_after", id)
 	}
 }
+
+// TestBodyDeadlineCutsUnauthenticatedTrickle cuts a POST whose body
+// never arrives even though auth rejects the request first: the
+// post-handler drain inherits the deadline armed at entry.
+func TestBodyDeadlineCutsUnauthenticatedTrickle(t *testing.T) {
+	orig := bodyReadTimeout
+	bodyReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = orig })
+
+	ts, _, _, _ := newTestStack(t, Options{})
+	host, _, err := net.SplitHostPort(ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("addr: %v", err)
+	}
+
+	// No token: auth answers 401 without reading, leaving the body to
+	// the drain. Headers promising 512 bytes, then a few and silence.
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	req := "POST /mcp HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Accept: application/json, text/event-stream\r\n" +
+		"Content-Length: 512\r\n\r\n" +
+		`{"partial`
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	// The 401 is flushed, then the cut closes the connection.
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the trickle was never cut: %v", err)
+	}
+	if !strings.Contains(string(resp), "401 Unauthorized") {
+		t.Fatalf("cut answer = %q, want the auth 401", resp)
+	}
+}
+
+// TestBodyDeadlineCutsNonPostTrickle cuts a non-POST request whose
+// body never arrives: the SDK refuses the method without reading, and
+// the post-handler drain inherits the deadline armed at entry.
+func TestBodyDeadlineCutsNonPostTrickle(t *testing.T) {
+	orig := bodyReadTimeout
+	bodyReadTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { bodyReadTimeout = orig })
+
+	ts, st, _, _ := newTestStack(t, Options{})
+	_, _, token := streamWithSource(t, st, "github")
+	host, _, err := net.SplitHostPort(ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("addr: %v", err)
+	}
+
+	conn, err := net.DialTimeout("tcp", ts.Listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	req := "PUT /mcp HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Authorization: Bearer " + token + "\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 512\r\n\r\n" +
+		`{"partial`
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write headers: %v", err)
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("read deadline: %v", err)
+	}
+	resp, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("the trickle was never cut: %v", err)
+	}
+	if !strings.Contains(string(resp), "405 Method Not Allowed") {
+		t.Fatalf("cut answer = %q, want the method 405", resp)
+	}
+}

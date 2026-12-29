@@ -193,9 +193,29 @@ func (s *Server) Handler() http.Handler {
 	h := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s.sdk }, &mcp.StreamableHTTPOptions{Stateless: true})
 	// The routing-header rule answers on the HTTP layer (400 +
 	// HeaderMismatch), which only a wrapper ahead of the SDK can do;
-	// auth stays the outermost concern.
+	// auth rejects before the guard reads a body.
 	guarded := s.routingHeaderGuard(h)
-	return auth.Middleware(s.opts.Store, s.opts.Logger)(guarded)
+	authed := auth.Middleware(s.opts.Store, s.opts.Logger)(guarded)
+	return s.bodyReadDeadline(authed)
+}
+
+// bodyReadDeadline arms the body read deadline ahead of auth. A
+// request rejected before the guard reads (no token, or a method the
+// SDK refuses) leaves its undrained body to net/http's post-handler
+// drain, and the drain inherits the armed deadline. Bodyless requests
+// are exempt: net/http starts their background read before the
+// handler, and it must not run under a deadline. The guard clears the
+// deadline once a POST body is buffered.
+func (s *Server) bodyReadDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength != 0 {
+			rc := http.NewResponseController(w)
+			if err := rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)); err != nil && s.opts.Logger != nil {
+				s.opts.Logger.Warn("body read deadline unavailable", "err", err)
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // principal resolves the calling account. The auth middleware normally
