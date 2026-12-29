@@ -167,13 +167,14 @@ func New(opts Options) *Server {
 			tick = engineTick
 		}
 		s.engine = &webhookEngine{
-			s:       s,
-			queue:   opts.Queue,
-			client:  guard.Client(deliveryTimeout),
-			retry:   retry,
-			tick:    tick,
-			lastSeq: make(map[string]int64),
-			jobs:    make(chan deliveryJob),
+			s:              s,
+			queue:          opts.Queue,
+			client:         guard.Client(deliveryTimeout),
+			retry:          retry,
+			tick:           tick,
+			lastSeq:        make(map[string]int64),
+			unreadableSeen: make(map[string]struct{}),
+			jobs:           make(chan deliveryJob),
 		}
 		s.registerEventsSubscribe()
 	}

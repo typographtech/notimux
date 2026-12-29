@@ -702,6 +702,164 @@ func TestWebhookSecretBoundToRow(t *testing.T) {
 	}
 }
 
+// TestUnreadableWebhookSecretDoesNotBlockMetadata pins the isolation
+// around a copied seal: the strict open still refuses the row, and the
+// reads that do not sign — pass classification, owner list, stale
+// pending, delete by id, delete by key — succeed with the secret empty.
+func TestUnreadableWebhookSecretDoesNotBlockMetadata(t *testing.T) {
+	ctx := context.Background()
+	st := openEncrypted(t, t.TempDir()+"/n.db", "", make([]byte, 32))
+	acct, err := st.CreateAccount(ctx, "unreadable")
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	other, err := st.CreateAccount(ctx, "other")
+	if err != nil {
+		t.Fatalf("other: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	old := now.Add(-time.Hour)
+
+	home := newWebhookRow(acct.ID, "sub_home", WebhookSubActive, now, now)
+	home.Secret = "whsec_home"
+	victim := newWebhookRow(acct.ID, "sub_victim", WebhookSubActive, now, now)
+	victim.Secret = "whsec_victim"
+	byKey := newWebhookRow(acct.ID, "sub_bykey", WebhookSubActive, now, now)
+	byKey.Secret = "whsec_bykey"
+	pending := newWebhookRow(acct.ID, "sub_pending", WebhookSubPending, old, old)
+	pending.Secret = "whsec_pending"
+	healthyPending := newWebhookRow(acct.ID, "sub_pending_ok", WebhookSubPending, old, old)
+	healthyPending.Secret = "whsec_pending_ok"
+	for _, sub := range []*WebhookSubscription{&home, &victim, &byKey, &pending, &healthyPending} {
+		if err := st.UpsertWebhookSubscription(ctx, sub, time.Hour); err != nil {
+			t.Fatalf("upsert %s: %v", sub.ID, err)
+		}
+	}
+
+	var blob string
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT secret FROM webhook_subscriptions WHERE id = ?`, home.ID,
+	).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{victim.ID, byKey.ID, pending.ID} {
+		if _, err := st.db.ExecContext(ctx,
+			`UPDATE webhook_subscriptions SET secret = ? WHERE id = ?`, blob, id,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := st.GetWebhookSubscription(ctx, victim.ID); err == nil {
+		t.Fatal("copied seal should not open")
+	}
+	if _, err := st.GetWebhookSubscriptionByKey(ctx, victim.OwnerAccount, victim.URL, victim.EventName, victim.Arguments); err == nil {
+		t.Fatal("copied seal should not open by key")
+	}
+	if _, err := st.ListWebhookSubscriptions(ctx); err == nil || !strings.Contains(err.Error(), "unseal") {
+		t.Fatalf("strict list = %v, want unseal failure", err)
+	}
+
+	pass, err := st.ListWebhookPassRows(ctx)
+	if err != nil {
+		t.Fatalf("pass rows: %v", err)
+	}
+	var sawHome bool
+	for _, sub := range pass.Opened {
+		if sub.ID == home.ID {
+			sawHome = true
+			if sub.Secret != "whsec_home" {
+				t.Fatalf("opened secret = %q", sub.Secret)
+			}
+		}
+		if sub.ID == victim.ID || sub.ID == byKey.ID {
+			t.Fatalf("unreadable row %s returned as opened", sub.ID)
+		}
+	}
+	if !sawHome {
+		t.Fatal("opened home row missing")
+	}
+	sawVictim := false
+	for _, sub := range pass.Unreadable {
+		if sub.ID != victim.ID && sub.ID != byKey.ID {
+			t.Fatalf("unexpected unreadable row %s", sub.ID)
+		}
+		if sub.Secret != "" || sub.PrevSecret != "" {
+			t.Fatalf("unreadable row %s carried secret material", sub.ID)
+		}
+		if sub.ExpiresAt.IsZero() || sub.StreamID == "" {
+			t.Fatalf("unreadable row %s missing sweep metadata: %+v", sub.ID, sub)
+		}
+		if sub.LastError != nil {
+			t.Fatalf("unreadable row %s lastError = %q", sub.ID, *sub.LastError)
+		}
+		if sub.ID == victim.ID {
+			sawVictim = true
+		}
+	}
+	if !sawVictim {
+		t.Fatal("victim missing from unreadable rows")
+	}
+
+	listed, err := st.ListWebhookSubscriptionsByOwner(ctx, acct.ID)
+	if err != nil {
+		t.Fatalf("list by owner: %v", err)
+	}
+	if len(listed) != 5 {
+		t.Fatalf("owner list = %d rows, want 5", len(listed))
+	}
+	for _, sub := range listed {
+		if sub.Secret != "" || sub.PrevSecret != "" || strings.Contains(sub.Secret, "enc") {
+			t.Fatalf("owner list returned secret material for %s", sub.ID)
+		}
+	}
+
+	stale, err := st.ListStalePendingWebhookSubscriptions(ctx, now.Add(-15*time.Minute))
+	if err != nil {
+		t.Fatalf("stale pending: %v", err)
+	}
+	var sawPending, sawHealthyPending bool
+	for _, sub := range stale {
+		if sub.Secret != "" || sub.PrevSecret != "" {
+			t.Fatalf("stale pending %s carried secret material", sub.ID)
+		}
+		switch sub.ID {
+		case pending.ID:
+			sawPending = true
+		case healthyPending.ID:
+			sawHealthyPending = true
+		}
+	}
+	if !sawPending || !sawHealthyPending {
+		t.Fatalf("stale pending = %+v, want both pending rows", stale)
+	}
+
+	if _, err := st.DeleteWebhookSubscriptionForOwner(ctx, other.ID, victim.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign delete: %v", err)
+	}
+	deleted, err := st.DeleteWebhookSubscriptionForOwner(ctx, acct.ID, victim.ID)
+	if err != nil {
+		t.Fatalf("delete by id: %v", err)
+	}
+	if deleted.StreamID != victim.StreamID || deleted.Secret != "" {
+		t.Fatalf("deleted row = %+v", deleted)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, victim.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("victim survived delete: %v", err)
+	}
+
+	removed, err := st.DeleteWebhookSubscriptionByKey(ctx, byKey.OwnerAccount, byKey.URL, byKey.EventName, byKey.Arguments)
+	if err != nil {
+		t.Fatalf("delete by key: %v", err)
+	}
+	if removed.ID != byKey.ID || removed.StreamID != byKey.StreamID || removed.Secret != "" {
+		t.Fatalf("deleted by key = %+v", removed)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, byKey.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("by-key row survived delete: %v", err)
+	}
+}
+
 // TestWebhookLegacyBlobResealOnRead: enc1-era secret and prev_secret
 // blobs read through the old nil-AAD way, and the read re-seals both
 // in place bound to the row — inline on the single-row path, deferred

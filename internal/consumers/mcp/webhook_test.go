@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -18,6 +20,8 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/typograph/notimux/internal/auth"
+	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/delivery"
 	"github.com/typograph/notimux/internal/delivery/memtest"
@@ -1349,4 +1353,173 @@ func TestSlowCallbackDoesNotStallOthers(t *testing.T) {
 	waitFor(t, 2*time.Second, "the fast delivery while the stalled callback holds a worker", func() bool {
 		return len(fastDone) > 0
 	})
+}
+
+// TestWebhookPassSkipsUnreadableSecret pins the delivery pass around a
+// seal bound to another id: that row is not signed, every other
+// subscription still delivers, the row is logged once across passes,
+// and expiry and pending sweeps still remove the row and its queue.
+// Unsubscribe of the live damaged grant does not need the secret to open.
+func TestWebhookPassSkipsUnreadableSecret(t *testing.T) {
+	ctx := context.Background()
+	key := make([]byte, 32)
+	st, err := store.OpenSQLite(ctx, t.TempDir()+"/test.db", store.WithSecretKey(key))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	log := logtest.NewMem()
+	queue := memtest.New(log)
+	srv := New(Options{
+		Store:               st,
+		Log:                 log,
+		Queue:               queue,
+		Version:             "test",
+		Logger:              logger,
+		WebhookAllowPrivate: true,
+		WebhookTLS:          &tls.Config{InsecureSkipVerify: true},
+	})
+	if srv.engine == nil {
+		t.Fatal("engine not built")
+	}
+
+	recv := newDeliveryReceiver()
+	rs := httptest.NewTLSServer(recv)
+	t.Cleanup(rs.Close)
+
+	acct, streamID, _ := streamWithSource(t, st, "github")
+	now := time.Now()
+	seed := func(id, path, status string, expires, updated time.Time) store.WebhookSubscription {
+		t.Helper()
+		sub := store.WebhookSubscription{
+			ID:           id,
+			OwnerAccount: acct.ID,
+			StreamID:     streamID,
+			URL:          rs.URL + path,
+			EventName:    "github.webhook",
+			Arguments:    string(pollArgs(streamID)),
+			Secret:       testWhsec(t),
+			Status:       status,
+			ExpiresAt:    expires,
+			CreatedAt:    now,
+			UpdatedAt:    updated,
+		}
+		if err := st.UpsertWebhookSubscription(ctx, &sub, time.Hour); err != nil {
+			t.Fatalf("seed %s: %v", id, err)
+		}
+		if err := queue.Ensure(ctx, streamID, sub.ID, 0); err != nil {
+			t.Fatalf("ensure %s: %v", id, err)
+		}
+		return sub
+	}
+	// A seal bound to a different id will not open on the surviving row.
+	// The write lands; the read-back refuses. Same refusal as a copied seal.
+	poison := func(sub store.WebhookSubscription) {
+		t.Helper()
+		poisoned := sub
+		poisoned.ID = sub.ID + "-other"
+		poisoned.Secret = testWhsec(t)
+		if err := st.UpsertWebhookSubscription(ctx, &poisoned, time.Hour); err == nil {
+			t.Fatal("seal bound to another id should not open")
+		}
+	}
+
+	healthy := seed("sub_ok", "/ok", store.WebhookSubActive, now.Add(time.Hour), now)
+	damaged := seed("sub_bad", "/bad", store.WebhookSubActive, now.Add(time.Hour), now)
+	ancient := seed("sub_old", "/old", store.WebhookSubActive, now.Add(-25*time.Hour), now.Add(-25*time.Hour))
+	pending := seed("sub_pend", "/pend", store.WebhookSubPending, now.Add(time.Hour), now.Add(-time.Hour))
+	poison(damaged)
+	poison(ancient)
+	poison(pending)
+
+	appendEnvelope(t, log, streamID, "evt_isolated", now)
+	srv.engine.pass(ctx)
+	srv.engine.pass(ctx)
+
+	var healthyPost *receivedPost
+	for i := range recv.eventPosts() {
+		post := recv.eventPosts()[i]
+		switch post.SubID {
+		case healthy.ID:
+			healthyPost = &post
+		case damaged.ID, ancient.ID, pending.ID:
+			t.Fatalf("signed a row whose secret will not open: %+v", post)
+		}
+	}
+	if healthyPost == nil {
+		t.Fatal("healthy subscription was not delivered")
+	}
+	if !coveredSecrets(*healthyPost, map[string]string{"healthy": healthy.Secret})["healthy"] {
+		t.Fatalf("healthy delivery not signed with its secret: %q", healthyPost.Sig)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, damaged.ID); err == nil {
+		t.Fatal("damaged row opened")
+	}
+	if !queue.Exists(streamID, damaged.ID) {
+		t.Fatal("in-lease damaged row lost its queue")
+	}
+	listed, err := st.ListWebhookSubscriptionsByOwner(ctx, acct.ID)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	var sawDamaged, sawHealthy bool
+	for _, sub := range listed {
+		if sub.Secret != "" || sub.PrevSecret != "" {
+			t.Fatalf("list returned secret material for %s", sub.ID)
+		}
+		switch sub.ID {
+		case damaged.ID:
+			sawDamaged = true
+			if sub.LastError != nil {
+				t.Fatalf("lastError = %q", *sub.LastError)
+			}
+		case healthy.ID:
+			sawHealthy = true
+		case ancient.ID, pending.ID:
+			t.Fatalf("swept row %s still listed", sub.ID)
+		}
+	}
+	if !sawDamaged || !sawHealthy {
+		t.Fatalf("list = %+v, want healthy and damaged", listed)
+	}
+	if queue.Exists(streamID, ancient.ID) {
+		t.Fatal("expired damaged row kept its queue")
+	}
+	if queue.Exists(streamID, pending.ID) {
+		t.Fatal("stale pending damaged row kept its queue")
+	}
+	if _, err := st.GetWebhookSubscription(ctx, ancient.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expired damaged row survived the sweep: %v", err)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, pending.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stale pending damaged row survived the sweep: %v", err)
+	}
+	const unreadableMsg = "webhook subscription secret will not open"
+	if n := strings.Count(logs.String(), unreadableMsg); n != 2 {
+		t.Fatalf("unreadable logs = %d, want 2 (once each); log:\n%s", n, logs.String())
+	}
+
+	authCtx := auth.WithPrincipal(ctx, core.Principal{Account: acct})
+	out, err := srv.unsubscribe(authCtx, &UnsubscribeEventsParams{
+		Name:      "github.webhook",
+		Arguments: pollArgs(streamID),
+		Delivery:  UnsubscribeDelivery{URL: damaged.URL},
+	})
+	if err != nil {
+		t.Fatalf("unsubscribe: %v", err)
+	}
+	if out == nil || out.ResultType != "complete" {
+		t.Fatalf("unsubscribe result: %+v", out)
+	}
+	if _, err := st.GetWebhookSubscription(ctx, damaged.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("damaged row survived unsubscribe: %v", err)
+	}
+	if queue.Exists(streamID, damaged.ID) {
+		t.Fatal("unsubscribe left the damaged row's queue")
+	}
 }
