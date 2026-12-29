@@ -17,6 +17,7 @@ import (
 
 	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -92,29 +93,72 @@ func New(opts Options) *Service {
 	return &Service{opts: opts, mutations: newAccountLimiters(mutationRate, mutationBurst)}
 }
 
-// accountLimiters rate-limits mutations per account. Process-local, like
-// the registration limiter (#1): single-node enforcement until a
-// store-backed limiter lands before multi-replica SaaS.
+// accountLimiters rate-limits mutations per account, one bucket per
+// account ID, capped against key spray. Process-local: each process
+// enforces its own buckets.
 type accountLimiters struct {
 	mu    sync.Mutex
 	m     map[string]*rate.Limiter
+	last  map[string]time.Time
 	rate  rate.Limit
 	burst int
+	// max, when set, overrides the production key cap. Tests use it.
+	max int
 }
 
 func newAccountLimiters(r rate.Limit, burst int) *accountLimiters {
-	return &accountLimiters{m: make(map[string]*rate.Limiter), rate: r, burst: burst}
+	return &accountLimiters{
+		m:     make(map[string]*rate.Limiter),
+		last:  make(map[string]time.Time),
+		rate:  r,
+		burst: burst,
+	}
 }
+
+// staleAccountAfter is when an idle account limiter may be forgotten.
+// It exceeds the time a full burst takes to refill at mutationRate, so
+// a forgotten bucket has already refilled.
+const staleAccountAfter = time.Hour
 
 func (l *accountLimiters) Allow(accountID string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
+	// Only idle buckets are forgotten. Resetting the map would drop
+	// every account's bucket, including keys still under their rate.
+	if len(l.m) >= l.maxKeys()/2 {
+		l.pruneIdle()
+	}
+
 	lim, ok := l.m[accountID]
 	if !ok {
+		if len(l.m) >= l.maxKeys() {
+			l.pruneIdle()
+		}
+		if len(l.m) >= l.maxKeys() {
+			return false
+		}
 		lim = rate.NewLimiter(l.rate, l.burst)
 		l.m[accountID] = lim
 	}
+	l.last[accountID] = time.Now()
 	return lim.Allow()
+}
+
+func (l *accountLimiters) maxKeys() int {
+	if l.max > 0 {
+		return l.max
+	}
+	return peer.MaxLimiterKeys
+}
+
+func (l *accountLimiters) pruneIdle() {
+	for k := range l.m {
+		if time.Since(l.last[k]) > staleAccountAfter {
+			delete(l.m, k)
+			delete(l.last, k)
+		}
+	}
 }
 
 // allowMutation gates a mutating service call per account.
