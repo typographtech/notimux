@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 )
 
 const (
@@ -50,18 +51,35 @@ func routingEventName(body []byte) (method, name string, ok bool) {
 	return probe.Method, probe.Params.Name, true
 }
 
+// bodyReadTimeout bounds how long a POST body may take to arrive.
+// Bytes are capped separately. A var so tests can shorten it.
+var bodyReadTimeout = 30 * time.Second
+
 // routingHeaderGuard enforces the rule ahead of the SDK handler.
+// A POST body is read under a deadline that is cleared once the body
+// is buffered: a long-lived stream must not inherit it.
 func (s *Server) routingHeaderGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			next.ServeHTTP(w, r)
 			return
 		}
+		// A deadline that cannot be armed must not refuse the request.
+		rc := http.NewResponseController(w)
+		if err := rc.SetReadDeadline(time.Now().Add(bodyReadTimeout)); err != nil && s.opts.Logger != nil {
+			s.opts.Logger.Warn("body read deadline unavailable", "err", err)
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		if err != nil {
 			// Unreadable: let the SDK answer this better than we can.
+			// The deadline stays armed: the body was not buffered.
 			next.ServeHTTP(w, r)
 			return
+		}
+		// The body is buffered. Clear the deadline before the handler:
+		// a long-lived stream must not inherit it.
+		if err := rc.SetReadDeadline(time.Time{}); err != nil && s.opts.Logger != nil {
+			s.opts.Logger.Warn("body read deadline clear failed", "err", err)
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
