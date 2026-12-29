@@ -1,7 +1,3 @@
-// The inbound webhook endpoint: POST /hooks/{stream_id}. The flow per
-// ROADMAP.md §8: route → rate-limit → cap body → adapter.Verify (the
-// only rejection path) → mint envelope → durable Append → 2xx. The ack
-// is fast because durability is JetStream's job, not a local queue's.
 package ingest
 
 import (

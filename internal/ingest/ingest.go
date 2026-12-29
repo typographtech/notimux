@@ -1,8 +1,7 @@
-// Package ingest holds the ingestion adapter framework (ROADMAP.md §8).
-// Each adapter owns sender authentication and the credential lifecycle
-// for its source; the core stores the adapter's configuration as opaque
-// JSON it never interprets. Verify — authenticating inbound deliveries —
-// joins the Adapter interface in M3, with the HTTP ingest path.
+// Package ingest authenticates inbound events and mints envelopes.
+// An [Adapter] owns sender authentication and the credential lifecycle
+// for one source. The core stores the adapter's configuration as
+// opaque JSON and does not interpret it.
 package ingest
 
 import (
