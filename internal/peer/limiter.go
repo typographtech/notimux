@@ -69,7 +69,7 @@ func (l *Limiter) Allow(key string) bool {
 	// Thresholding removes the scan while the map is small; near the
 	// cap every Allow still scans, and a fresh-key flood at the cap
 	// still costs O(map) per call — the hard cap, not the sweep, is
-	// the bound. A time-throttled sweep is follow-up work.
+	// the bound.
 	if len(l.m) >= l.maxKeys()/2 {
 		l.pruneIdle()
 	}

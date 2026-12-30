@@ -88,13 +88,9 @@ const (
 // host per second, a small burst. The per-(principal, url) cache
 // already spares honest re-subscribes the handshake for a day, so this
 // only binds cross-URL / cross-principal bursts against one host. A
-// dry bucket WAITS within the caller's context — a hammering caller's
+// dry bucket WAITS within the caller's context; a hammering caller's
 // excess handshakes queue at the refill rate and lapse into the
-// existing timeout classification, no new error shape. The one
-// exception is the host cap (#50): a new host refused there is a
-// server limit, answered ResourceExhausted like the other caps
-// (verifyWireErr) — never an endpoint failure, since the receiver is
-// never dialed. Hard-coded per ROADMAP §9.
+// existing timeout classification. Hard-coded per ROADMAP §9.
 const (
 	verifyHostBurst  = 4
 	verifyHostRefill = time.Second
@@ -131,8 +127,7 @@ const staleVerifyHostAfter = time.Hour
 
 // errTooManyHosts reports a new host refused at the key cap. It is a
 // refusal, not a wait: the cap does not drain with time, so waiting
-// cannot help. verifyWireErr maps it to -32025, the spec's
-// server-limit code, never a CallbackEndpointError.
+// cannot help.
 var errTooManyHosts = errors.New("mcp: too many distinct verification hosts")
 
 // take reserves one verification against host, waiting for the next
