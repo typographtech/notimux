@@ -512,10 +512,12 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// the handshake and any store write: no receiver contact, no
 	// pending row to clean up. The count includes pending rows — an
 	// in-flight first subscribe is about to cost a consumer, the
-	// guard's whole concern — so the hole caller concurrency opened
-	// inside one handshake window collapses to the microsecond
-	// check-then-act gap: concurrent first subscribes can still slip
-	// one past each other, a runaway guard, not accounting.
+	// guard's whole concern. The pace wait sits inside the window this
+	// check opens — a row minted after a wait cannot be counted
+	// during it — so the cap is checked again immediately before the
+	// upsert (recheckSubscriptionCap); the residual hole is the
+	// microsecond check-then-act gap between that re-check and the
+	// write, a runaway guard, not accounting.
 	if !refresh && s.opts.MaxWebhookSubscriptions > 0 {
 		n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, owner.ID)
 		if cerr != nil {
@@ -578,17 +580,27 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// its own secret and TTL are ignored, the wart #40's narrow guard
 	// accepts (the response reports the surviving row, so it never
 	// lies about what is live).
+
 	// Reserve the per-host pace slot BEFORE the row is minted: a
 	// host-cap refusal is then write-free — nothing minted, nothing to
 	// clean up — the refuse-before-any-write shape the subscription
 	// cap already has. A dry bucket's wait also precedes the row, so
-	// a crash mid-wait strands nothing for the sweeper.
+	// a crash mid-wait strands nothing for the sweeper. The price is
+	// that the wait reopens the cap's accounting gap; the re-check
+	// below closes it again before the write.
 	if !verified && !refresh {
 		if perr := s.paceHost(ctx, sub); perr != nil {
 			return nil, s.verifyWireErr(perr, sub)
 		}
 		if testBeforeSubscribeUpsert != nil {
 			testBeforeSubscribeUpsert()
+		}
+		// The pace wait — or a seam parked just above — sat between
+		// the initial cap check and this write, and a row minted after
+		// a wait cannot be counted during it. Re-check immediately
+		// before the upsert.
+		if rerr := s.recheckSubscriptionCap(ctx, sub); rerr != nil {
+			return nil, rerr
 		}
 	}
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
@@ -746,6 +758,38 @@ func (s *Server) verifyWireErr(err error, sub store.WebhookSubscription) error {
 		return errResourceExhausted("verification_hosts", int64(s.verifyHosts.maxKeys()))
 	}
 	return errCallbackEndpoint(callbackReason(err))
+}
+
+// recheckSubscriptionCap re-runs the per-account cap decision after
+// the pace wait (or a parked test seam) that followed the initial
+// check: a row minted after a wait cannot be counted during it, so
+// the wait reopens the concurrency gap the initial check closed. A
+// row that appeared under this call's identity key means a sibling
+// won the key — that is not a new slot, and the upsert's conflict
+// clause governs what happens next. A still-fresh key at the cap is
+// refused ResourceExhausted with no write; the token the wait spent
+// is not refunded.
+func (s *Server) recheckSubscriptionCap(ctx context.Context, sub store.WebhookSubscription) error {
+	if s.opts.MaxWebhookSubscriptions <= 0 {
+		return nil
+	}
+	_, kerr := s.opts.Store.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
+	if kerr == nil {
+		return nil
+	}
+	if !errors.Is(kerr, store.ErrNotFound) {
+		return errInternal("subscription store unavailable")
+	}
+	n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, sub.OwnerAccount)
+	if cerr != nil {
+		return errInternal("subscription store unavailable")
+	}
+	if n >= s.opts.MaxWebhookSubscriptions {
+		s.opts.Logger.Warn("webhook subscription cap reached",
+			"owner_account", sub.OwnerAccount, "limit", s.opts.MaxWebhookSubscriptions)
+		return errResourceExhausted("subscriptions", s.opts.MaxWebhookSubscriptions)
+	}
+	return nil
 }
 
 // verifyCallback runs the handshake with its own timeout; a hanging

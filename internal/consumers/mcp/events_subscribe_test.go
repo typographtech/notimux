@@ -1434,6 +1434,119 @@ func TestWebhookSubscriptionCap(t *testing.T) {
 	}
 }
 
+// TestSubscribeCapHoldsAcrossPaceWait pins the concurrency hole the
+// pre-upsert pace wait reopens: a row minted after a wait cannot be
+// counted during it, so a second first subscribe that passes the
+// initial cap check while the first is mid-flow must not also mint —
+// the cap is re-checked immediately before the upsert. A parks at the
+// test seam after passing its initial check; B then sails through its
+// own initial check (A has minted nothing), takes the next pace
+// token, and upserts; released, A's re-check sees B's row at the cap
+// and is refused ResourceExhausted on subscriptions.
+func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _, s := newWebhookStackWithKey(t, true, nil, func(o *Options) {
+		o.MaxWebhookSubscriptions = 1
+	})
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	csA := subscribeClient(ctx, t, ts.URL, token)
+	csB := subscribeClient(ctx, t, ts.URL, token)
+
+	// A drained one-token bucket: A's pace wait is one real refill.
+	// httptest binds 127.0.0.1, the host both callback URLs share.
+	s.verifyHosts = newVerifyHosts(1, 20*time.Millisecond)
+	if _, ok, admitted := s.verifyHosts.reserve("127.0.0.1"); !ok || !admitted {
+		t.Fatal("drain the burst")
+	}
+
+	// The seam parks the first caller — A — between its initial cap
+	// check and the re-check; later callers pass through. A mutex, not
+	// sync.Once: Once.Do would park B behind A and deadlock.
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	var mu sync.Mutex
+	first := true
+	testBeforeSubscribeUpsert = func() {
+		mu.Lock()
+		f := first
+		first = false
+		mu.Unlock()
+		if f {
+			close(parked)
+			<-release
+		}
+	}
+	t.Cleanup(func() { testBeforeSubscribeUpsert = nil })
+
+	// Goroutine calls cannot use the t.Fatal-happy helpers, so the
+	// raw method call is mirrored here (subWithOpts minus the Helper).
+	type subCall struct {
+		res *SubscribeEventsResult
+		err error
+	}
+	call := func(cs *mcp.ClientSession, path string) subCall {
+		res, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](
+			ctx, cs, eventsMethodSubscribe,
+			subscribeParams("github.webhook", streamID, rs.URL+path, secretString, nil))
+		return subCall{res, err}
+	}
+
+	// A passes the initial cap check, spends its pace token on a real
+	// wait, and parks — no row minted.
+	resA := make(chan subCall, 1)
+	go func() { resA <- call(csA, "/a") }()
+	<-parked
+
+	// B arrives mid-gap: its initial check sees the count still at
+	// zero — A has minted nothing — and B mints the one row the cap
+	// allows.
+	resB := make(chan subCall, 1)
+	go func() { resB <- call(csB, "/b") }()
+	select {
+	case b := <-resB:
+		if b.err != nil {
+			t.Fatalf("B, the sole mint under a cap of one, failed: %v", b.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("B never completed while A was parked")
+	}
+
+	// Released, A's re-check sees B's row: the count is at the cap, so
+	// A is refused with no write of its own.
+	close(release)
+	var a subCall
+	select {
+	case a = <-resA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never returned after release")
+	}
+	var wire *jsonrpc.Error
+	if !errors.As(a.err, &wire) || wire.Code != -32025 || wire.Message != "ResourceExhausted" {
+		t.Fatalf("A's re-check = %v, want -32025 ResourceExhausted", a.err)
+	}
+	if !strings.Contains(string(wire.Data), `"limit":"subscriptions"`) {
+		t.Fatalf("A's refusal data = %s, want the subscriptions limit", wire.Data)
+	}
+
+	// Exactly one row: B's. A's key never minted, and only B's
+	// handshake ever reached the receiver.
+	if n, err := st.CountWebhookSubscriptionsByOwner(ctx, acct.ID); err != nil || n != 1 {
+		t.Fatalf("rows = %d (err %v), want 1 — both first subscribes passed the initial check", n, err)
+	}
+	if _, kerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+"/a", "github.webhook", string(pollArgs(streamID))); !errors.Is(kerr, store.ErrNotFound) {
+		t.Fatalf("A minted a row despite the re-check: %v", kerr)
+	}
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1 (B's)", recv.handshakes())
+	}
+}
+
 // TestVerifyHostsPacing pins the per-host verification bucket (issue
 // #13): the burst takes without waiting, the next token waits one
 // refill, hosts pace independently, and a cancelled context ends the
