@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -79,7 +78,7 @@ const (
 // Service manages streams across both faces.
 type Service struct {
 	opts      Options
-	mutations *accountLimiters
+	mutations *peer.Limiter
 }
 
 // New creates a stream-management service.
@@ -90,78 +89,11 @@ func New(opts Options) *Service {
 	if opts.MaxPerAccount <= 0 {
 		opts.MaxPerAccount = 20
 	}
-	return &Service{opts: opts, mutations: newAccountLimiters(mutationRate, mutationBurst)}
+	return &Service{opts: opts, mutations: peer.NewLimiter(mutationRate, mutationBurst)}
 }
 
-// accountLimiters rate-limits mutations per account, one bucket per
-// account ID, capped against key spray. Process-local: each process
-// enforces its own buckets.
-type accountLimiters struct {
-	mu    sync.Mutex
-	m     map[string]*rate.Limiter
-	last  map[string]time.Time
-	rate  rate.Limit
-	burst int
-	// max, when set, overrides the production key cap. Tests use it.
-	max int
-}
-
-func newAccountLimiters(r rate.Limit, burst int) *accountLimiters {
-	return &accountLimiters{
-		m:     make(map[string]*rate.Limiter),
-		last:  make(map[string]time.Time),
-		rate:  r,
-		burst: burst,
-	}
-}
-
-// staleAccountAfter is when an idle account limiter may be forgotten.
-// It exceeds the time a full burst takes to refill at mutationRate, so
-// a forgotten bucket has already refilled.
-const staleAccountAfter = time.Hour
-
-func (l *accountLimiters) Allow(accountID string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	// Only idle buckets are forgotten. Resetting the map would drop
-	// every account's bucket, including keys still under their rate.
-	if len(l.m) >= l.maxKeys()/2 {
-		l.pruneIdle()
-	}
-
-	lim, ok := l.m[accountID]
-	if !ok {
-		if len(l.m) >= l.maxKeys() {
-			l.pruneIdle()
-		}
-		if len(l.m) >= l.maxKeys() {
-			return false
-		}
-		lim = rate.NewLimiter(l.rate, l.burst)
-		l.m[accountID] = lim
-	}
-	l.last[accountID] = time.Now()
-	return lim.Allow()
-}
-
-func (l *accountLimiters) maxKeys() int {
-	if l.max > 0 {
-		return l.max
-	}
-	return peer.MaxLimiterKeys
-}
-
-func (l *accountLimiters) pruneIdle() {
-	for k := range l.m {
-		if time.Since(l.last[k]) > staleAccountAfter {
-			delete(l.m, k)
-			delete(l.last, k)
-		}
-	}
-}
-
-// allowMutation gates a mutating service call per account.
+// allowMutation gates a mutating service call per account, bounded by
+// the shared key cap (peer.Limiter; single-node caveat, #1).
 func (s *Service) allowMutation(owner core.Account) error {
 	if !s.mutations.Allow(owner.ID) {
 		return ErrRateLimited

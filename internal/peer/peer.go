@@ -1,4 +1,7 @@
-// Package peer decides which address a request is rate-limited as.
+// Package peer decides which address a request is rate-limited as,
+// and holds the bounded per-key limiter (limiter.go) that address —
+// and the non-address keys like stream and account IDs — are enforced
+// with.
 //
 // X-Forwarded-For is read only when the immediate TCP peer is in the
 // configured trusted-proxy set. The client is the rightmost address in
@@ -14,10 +17,6 @@ import (
 	"net/netip"
 	"strings"
 )
-
-// MaxLimiterKeys is the cap on distinct per-IP limiter entries. A new
-// key at the cap is refused rather than inserted.
-const MaxLimiterKeys = 100_000
 
 // ParseList parses a comma-separated list of CIDRs or bare IPs. A bare
 // IP is a single-address prefix. Empty input is an empty set. A bad

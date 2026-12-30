@@ -1434,6 +1434,137 @@ func TestWebhookSubscriptionCap(t *testing.T) {
 	}
 }
 
+// TestSubscribeCapHoldsAcrossPaceWait pins the concurrency hole the
+// pre-upsert pace wait reopens: a row minted after a wait cannot be
+// counted during it, so a second first subscribe that passes the
+// initial cap check while the first is mid-flow must not also mint —
+// the cap is re-checked immediately before the upsert. A parks at the
+// test seam after passing its initial check; B then sails through its
+// own initial check (A has minted nothing), takes the next pace
+// token, and upserts; released, A's re-check sees B's row at the cap
+// and is refused ResourceExhausted on subscriptions.
+func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, _, s := newWebhookStackWithKey(t, true, nil, func(o *Options) {
+		o.MaxWebhookSubscriptions = 1
+	})
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	csA := subscribeClient(ctx, t, ts.URL, token)
+	csB := subscribeClient(ctx, t, ts.URL, token)
+
+	// A drained one-token bucket: A's pace wait is one real refill.
+	// httptest binds 127.0.0.1, the host both callback URLs share.
+	s.verifyHosts = newVerifyHosts(1, 20*time.Millisecond)
+	if _, ok, admitted := s.verifyHosts.reserve("127.0.0.1"); !ok || !admitted {
+		t.Fatal("drain the burst")
+	}
+
+	// The seam parks the first caller — A — between its initial cap
+	// check and the re-check; later callers pass through. A mutex, not
+	// sync.Once: Once.Do would park B behind A and deadlock.
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	closeOnce := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	var mu sync.Mutex
+	first := true
+	testBeforeSubscribeUpsert = func() {
+		mu.Lock()
+		f := first
+		first = false
+		mu.Unlock()
+		if f {
+			close(parked)
+			<-release
+		}
+	}
+	t.Cleanup(func() { testBeforeSubscribeUpsert = nil })
+
+	// The gate unwinds FIRST in cleanup (LIFO: registered after the
+	// client sessions, whose Close waits on the parked call), so a
+	// failed assertion with A at the seam fails the test instead of
+	// wedging the package; the select keeps the close idempotent
+	// against the happy path's release.
+	t.Cleanup(func() { closeOnce(release) })
+
+	// Goroutine calls cannot use the t.Fatal-happy helpers, so the
+	// raw method call is mirrored here (subWithOpts minus the Helper).
+	type subCall struct {
+		res *SubscribeEventsResult
+		err error
+	}
+	call := func(cs *mcp.ClientSession, path string) subCall {
+		res, err := mcp.CallCustomMethod[*SubscribeEventsParams, *SubscribeEventsResult](
+			ctx, cs, eventsMethodSubscribe,
+			subscribeParams("github.webhook", streamID, rs.URL+path, secretString, nil))
+		return subCall{res, err}
+	}
+
+	// A passes the initial cap check, spends its pace token on a real
+	// wait, and parks — no row minted.
+	resA := make(chan subCall, 1)
+	go func() { resA <- call(csA, "/a") }()
+	select {
+	case <-parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never reached the seam — a check ahead of it refused the call")
+	}
+
+	// B arrives mid-gap: its initial check sees the count still at
+	// zero — A has minted nothing — and B mints the one row the cap
+	// allows.
+	resB := make(chan subCall, 1)
+	go func() { resB <- call(csB, "/b") }()
+	select {
+	case b := <-resB:
+		if b.err != nil {
+			t.Fatalf("B, the sole mint under a cap of one, failed: %v", b.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("B never completed while A was parked")
+	}
+
+	// Released, A's re-check sees B's row: the count is at the cap, so
+	// A is refused with no write of its own.
+	closeOnce(release)
+	var a subCall
+	select {
+	case a = <-resA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never returned after release")
+	}
+	var wire *jsonrpc.Error
+	if !errors.As(a.err, &wire) || wire.Code != -32025 || wire.Message != "ResourceExhausted" {
+		t.Fatalf("A's re-check = %v, want -32025 ResourceExhausted", a.err)
+	}
+	if !strings.Contains(string(wire.Data), `"limit":"subscriptions"`) {
+		t.Fatalf("A's refusal data = %s, want the subscriptions limit", wire.Data)
+	}
+
+	// Exactly one row: B's. A's key never minted, and only B's
+	// handshake ever reached the receiver.
+	if n, err := st.CountWebhookSubscriptionsByOwner(ctx, acct.ID); err != nil || n != 1 {
+		t.Fatalf("rows = %d (err %v), want 1 — both first subscribes passed the initial check", n, err)
+	}
+	if _, kerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL+"/a", "github.webhook", string(pollArgs(streamID))); !errors.Is(kerr, store.ErrNotFound) {
+		t.Fatalf("A minted a row despite the re-check: %v", kerr)
+	}
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1 (B's)", recv.handshakes())
+	}
+}
+
 // TestVerifyHostsPacing pins the per-host verification bucket (issue
 // #13): the burst takes without waiting, the next token waits one
 // refill, hosts pace independently, and a cancelled context ends the
@@ -1445,16 +1576,16 @@ func TestVerifyHostsPacing(t *testing.T) {
 
 	// The burst takes without waiting.
 	for i := 0; i < 2; i++ {
-		if _, ok := v.reserve("h"); !ok {
+		if _, ok, _ := v.reserve("h"); !ok {
 			t.Fatalf("burst take %d waited", i)
 		}
 	}
 	// The bucket is dry: the next token waits one refill.
-	if _, ok := v.reserve("h"); ok {
+	if _, ok, _ := v.reserve("h"); ok {
 		t.Fatal("dry bucket handed out a token")
 	}
 	// Another host paces independently — its burst is untouched.
-	if _, ok := v.reserve("other"); !ok {
+	if _, ok, _ := v.reserve("other"); !ok {
 		t.Fatal("per-host isolation broken: another host waited for h's refill")
 	}
 	// The paced take waits ≈ one refill interval before serving. The
@@ -1471,5 +1602,169 @@ func TestVerifyHostsPacing(t *testing.T) {
 	cancel()
 	if err := v.take(cctx, "h"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled take = %v, want context.Canceled", err)
+	}
+}
+
+// TestVerifyHostsBounded pins the eviction rule verifyHosts shares
+// with peer.Limiter (#50): capped, refused-not-waited at the cap,
+// idle-forgotten, debt-keeping, threshold-swept. The refill is an
+// hour so no debt assertion can be outrun.
+func TestVerifyHostsBounded(t *testing.T) {
+	v := newVerifyHosts(2, time.Hour)
+	v.max = 4
+
+	// Four fresh hosts fill the cap; the flood within the idle window
+	// cannot grow the map past it.
+	for i := 0; i < 4; i++ {
+		if _, ok, admitted := v.reserve(fmt.Sprintf("h%d", i)); !ok || !admitted {
+			t.Fatalf("fresh host %d: ok=%v admitted=%v", i, ok, admitted)
+		}
+	}
+	if len(v.buckets) != 4 {
+		t.Fatalf("buckets = %d, want the cap of 4", len(v.buckets))
+	}
+
+	// A fifth host is refused outright — the cap does not drain with
+	// time, so waiting cannot help. The uncancelled context proves
+	// take answers instead of parking on it.
+	if err := v.take(context.Background(), "fifth"); !errors.Is(err, errTooManyHosts) {
+		t.Fatalf("host past the cap: %v, want errTooManyHosts", err)
+	}
+
+	// An existing host still paces through the refusal, and its next
+	// take — the last of its burst — leaves it drained but recent,
+	// debt intact across the sweep.
+	if _, ok, _ := v.reserve("h0"); !ok {
+		t.Fatal("existing host lost its bucket at the cap")
+	}
+	if wait, ok, _ := v.reserve("h0"); ok || wait <= 0 {
+		t.Fatalf("recent drained bucket was reset by the sweep: ok=%v wait=%v", ok, wait)
+	}
+
+	// h3 leaves dry; an idle bucket is forgotten to make room for a
+	// new host.
+	if _, ok, _ := v.reserve("h3"); !ok {
+		t.Fatal("drain h3 before forgetting it")
+	}
+	v.mu.Lock()
+	v.buckets["h3"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	v.mu.Unlock()
+	if _, ok, admitted := v.reserve("newhost"); !ok || !admitted {
+		t.Fatalf("idle bucket not recycled: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := v.buckets["h3"]; still {
+		t.Fatal("idle bucket was not forgotten")
+	}
+
+	// The forgotten host returns as a full bucket, not the drained one
+	// it left as — once room is freed for it.
+	v.mu.Lock()
+	v.buckets["h2"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	v.mu.Unlock()
+	if _, ok, admitted := v.reserve("h3"); !ok || !admitted {
+		t.Fatalf("forgotten host did not return as a full bucket: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := v.buckets["h2"]; still {
+		t.Fatal("idle bucket was not forgotten to make room")
+	}
+
+	// The sweep is thresholded, not per-reserve: below half the cap an
+	// idle bucket survives — no scan runs, so nothing is dropped.
+	small := newVerifyHosts(2, time.Hour)
+	small.max = 4
+	if _, ok, _ := small.reserve("only"); !ok {
+		t.Fatal("seed the small map")
+	}
+	small.mu.Lock()
+	small.buckets["only"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	small.mu.Unlock()
+	if _, ok, admitted := small.reserve("another"); !ok || !admitted {
+		t.Fatalf("reserve beside an idle bucket: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := small.buckets["only"]; !still {
+		t.Fatal("idle bucket swept below the threshold")
+	}
+}
+
+// TestSubscribeVerifyHostCap pins the wire shape of a host-cap
+// refusal (#50): -32025 naming the limit, never a CallbackEndpointError
+// — the receiver is never dialed. A first subscribe still cleans up
+// the pending row it minted; a refresh leaves the live grant on its
+// own terms.
+func TestSubscribeVerifyHostCap(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, queue, s := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	// A one-slot map holding a host that is not the receiver's: every
+	// real callback host is a new key at the cap.
+	armCap := func() {
+		s.verifyHosts = newVerifyHosts(verifyHostBurst, verifyHostRefill)
+		s.verifyHosts.max = 1
+		if _, ok, admitted := s.verifyHosts.reserve("filler.invalid"); !ok || !admitted {
+			t.Fatal("fill the host cap")
+		}
+	}
+
+	// The first subscribe is refused without receiver contact, and the
+	// pending row it minted does not survive the refusal.
+	armCap()
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil,
+		-32025, `"limit":"verification_hosts"`, `"max":1`)
+	if recv.handshakes() != 0 {
+		t.Fatal("the host-cap refusal dialed the receiver")
+	}
+	if _, kerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); !errors.Is(kerr, store.ErrNotFound) {
+		t.Fatalf("refused first subscribe left a row: %v", kerr)
+	}
+
+	// Disarm the cap so a live grant can exist. Its handshake is the
+	// only receiver contact this test makes.
+	s.verifyHosts = newVerifyHosts(verifyHostBurst, verifyHostRefill)
+	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("consumer missing after the live subscribe")
+	}
+	row, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("row: %v", err)
+	}
+
+	// A day past the cache, a refresh must re-run the handshake. With
+	// the cap re-armed it is refused instead — and the live grant
+	// keeps its own terms: the refresh's new secret and longer TTL
+	// never apply, the consumer stays.
+	armCap()
+	if err := st.MarkWebhookVerified(ctx, acct.ID, rs.URL, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("lapse the verification cache: %v", err)
+	}
+	longer := int64(30 * 24 * 3600 * 1000)
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &longer,
+		-32025, `"limit":"verification_hosts"`, `"max":1`)
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1 (the live subscribe only)", recv.handshakes())
+	}
+	after, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("the refused refresh deleted the live row: %v", err)
+	}
+	if after.ID != first.ID || after.Status != store.WebhookSubActive {
+		t.Fatalf("row = id %s status %s", after.ID, after.Status)
+	}
+	if after.Secret != row.Secret {
+		t.Fatal("the refused refresh replaced the secret")
+	}
+	if !after.ExpiresAt.Equal(row.ExpiresAt) {
+		t.Fatalf("the refused refresh moved the expiry: %v vs %v", after.ExpiresAt, row.ExpiresAt)
+	}
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("the refused refresh removed the consumer")
 	}
 }

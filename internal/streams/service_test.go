@@ -16,6 +16,7 @@ import (
 	"github.com/typograph/notimux/internal/core"
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -269,30 +270,19 @@ func TestValidationAndSources(t *testing.T) {
 	}
 }
 
-// A new key at the cap is refused. An idle key is forgotten to make
-// room; a recently used key keeps its bucket and still passes.
+// A new key at the cap is refused; a recently used key keeps passing.
+// Idle-forget and sweep-keeps-debt are pinned in internal/peer, where
+// the tests can backdate entries directly.
 func TestAccountLimiterCap(t *testing.T) {
-	l := newAccountLimiters(rate.Inf, 1)
-	l.max = 2
+	l := peer.NewLimiterWithCap(rate.Inf, 1, 2)
 	if !l.Allow("recent") || !l.Allow("idle") {
 		t.Fatal("seed keys")
 	}
-	recent := l.m["recent"]
 	if l.Allow("blocked") {
 		t.Fatal("new key at cap should be refused")
 	}
-	if l.m["recent"] != recent || !l.Allow("recent") {
+	if !l.Allow("recent") {
 		t.Fatal("existing key under its rate should keep passing")
-	}
-	l.last["idle"] = time.Now().Add(-2 * staleAccountAfter)
-	if !l.Allow("fresh") {
-		t.Fatal("idle entry should be forgotten to make room")
-	}
-	if _, ok := l.m["idle"]; ok {
-		t.Fatal("idle entry was not forgotten")
-	}
-	if l.m["recent"] != recent || !l.Allow("recent") {
-		t.Fatal("recently used key should survive the sweep and still pass")
 	}
 }
 

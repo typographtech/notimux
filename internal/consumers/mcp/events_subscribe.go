@@ -35,6 +35,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/typograph/notimux/internal/delivery"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -87,23 +88,26 @@ const (
 // host per second, a small burst. The per-(principal, url) cache
 // already spares honest re-subscribes the handshake for a day, so this
 // only binds cross-URL / cross-principal bursts against one host. A
-// dry bucket WAITS within the caller's context — no new error shape on
-// the wire; a hammering caller's excess handshakes queue at the refill
-// rate and lapse into the existing timeout classification. Hard-coded
-// per ROADMAP §9.
+// dry bucket WAITS within the caller's context; a hammering caller's
+// excess handshakes queue at the refill rate and lapse into the
+// existing timeout classification. Hard-coded per ROADMAP §9.
 const (
 	verifyHostBurst  = 4
 	verifyHostRefill = time.Second
 )
 
 // verifyHosts paces verification POSTs per destination host: one lazy
-// token bucket per host. Bounded state — one entry per host ever
-// verified against, a few words each.
+// token bucket per host. Bounded the way every other per-key limiter
+// is (peer.Limiter): the map is capped against host spray, a new host
+// at the cap is refused, and buckets idle past staleVerifyHostAfter
+// are forgotten to make room (#50).
 type verifyHosts struct {
 	mu      sync.Mutex
 	burst   float64
 	refill  time.Duration
 	buckets map[string]*verifyBucket
+	// max, when set, overrides the production key cap. Tests use it.
+	max int
 }
 
 type verifyBucket struct {
@@ -115,13 +119,27 @@ func newVerifyHosts(burst int, refill time.Duration) *verifyHosts {
 	return &verifyHosts{burst: float64(burst), refill: refill}
 }
 
+// staleVerifyHostAfter is when an idle host bucket becomes prunable.
+// A full bucket refills in burst×refill (four seconds at the defaults),
+// so a bucket idle this long has long been full — forgetting it is
+// indistinguishable from keeping it.
+const staleVerifyHostAfter = time.Hour
+
+// errTooManyHosts reports a new host refused at the key cap. It is a
+// refusal, not a wait: the cap does not drain with time, so waiting
+// cannot help.
+var errTooManyHosts = errors.New("mcp: too many distinct verification hosts")
+
 // take reserves one verification against host, waiting for the next
 // token when the bucket is dry; ctx ends the wait.
 func (v *verifyHosts) take(ctx context.Context, host string) error {
 	for {
-		wait, ok := v.reserve(host)
+		wait, ok, admitted := v.reserve(host)
 		if ok {
 			return nil
+		}
+		if !admitted {
+			return errTooManyHosts
 		}
 		select {
 		case <-ctx.Done():
@@ -131,14 +149,31 @@ func (v *verifyHosts) take(ctx context.Context, host string) error {
 	}
 }
 
-// reserve holds one token for host or reports the wait until one. The
-// lazy refill clamps at the burst; the mutex is never held across a
-// wait, so hosts pace independently.
-func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
+// reserve holds one token for host, reports the wait until one
+// (ok=false, admitted=true), or reports that a new host was refused at
+// the cap with no idle room (admitted=false). The lazy refill clamps
+// at the burst; the mutex is never held across a wait, so hosts pace
+// independently.
+func (v *verifyHosts) reserve(host string) (wait time.Duration, ok, admitted bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	b, ok := v.buckets[host]
-	if !ok {
+
+	// Same thresholded sweep as peer.Limiter: thresholding removes the
+	// scan only while the map is small — past half the cap every
+	// reserve still sweeps under the mutex, and a fresh-host flood
+	// keeps its entries recent, so the idle age never prunes them. The
+	// cap, not the sweep, is the bound.
+	if len(v.buckets) >= v.maxKeys()/2 {
+		v.pruneIdle()
+	}
+	b, found := v.buckets[host]
+	if !found {
+		if len(v.buckets) >= v.maxKeys() {
+			v.pruneIdle()
+		}
+		if len(v.buckets) >= v.maxKeys() {
+			return 0, false, false
+		}
 		b = &verifyBucket{tokens: v.burst, last: time.Now()}
 		if v.buckets == nil {
 			v.buckets = map[string]*verifyBucket{}
@@ -155,9 +190,26 @@ func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
 	b.last = now
 	if b.tokens >= 1 {
 		b.tokens--
-		return 0, true
+		return 0, true, true
 	}
-	return time.Duration((1 - b.tokens) * float64(v.refill)), false
+	return time.Duration((1 - b.tokens) * float64(v.refill)), false, true
+}
+
+func (v *verifyHosts) maxKeys() int {
+	if v.max > 0 {
+		return v.max
+	}
+	return peer.MaxLimiterKeys
+}
+
+// pruneIdle forgets buckets idle past staleVerifyHostAfter — never a
+// wholesale reset (peer.Limiter's Allow records why that is sprayable).
+func (v *verifyHosts) pruneIdle() {
+	for h, b := range v.buckets {
+		if time.Since(b.last) > staleVerifyHostAfter {
+			delete(v.buckets, h)
+		}
+	}
 }
 
 // testBeforeSubscribeUpsert, when set, parks a lapsed first subscribe
@@ -460,10 +512,12 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// the handshake and any store write: no receiver contact, no
 	// pending row to clean up. The count includes pending rows — an
 	// in-flight first subscribe is about to cost a consumer, the
-	// guard's whole concern — so the hole caller concurrency opened
-	// inside one handshake window collapses to the microsecond
-	// check-then-act gap: concurrent first subscribes can still slip
-	// one past each other, a runaway guard, not accounting.
+	// guard's whole concern. The pace wait sits inside the window this
+	// check opens — a row minted after a wait cannot be counted
+	// during it — so the cap is checked again immediately before the
+	// upsert (recheckSubscriptionCap); the residual hole is the
+	// microsecond check-then-act gap between that re-check and the
+	// write, a runaway guard, not accounting.
 	if !refresh && s.opts.MaxWebhookSubscriptions > 0 {
 		n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, owner.ID)
 		if cerr != nil {
@@ -510,8 +564,11 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// existing grant untouched; the new secret and TTL apply only on
 	// success.
 	if !verified && refresh {
+		if err := s.paceHost(ctx, sub); err != nil {
+			return nil, s.verifyWireErr(err, sub)
+		}
 		if err := s.verifyCallback(ctx, sub, secret); err != nil {
-			return nil, errCallbackEndpoint(callbackReason(err))
+			return nil, s.verifyWireErr(err, sub)
 		}
 	}
 
@@ -523,8 +580,28 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// its own secret and TTL are ignored, the wart #40's narrow guard
 	// accepts (the response reports the surviving row, so it never
 	// lies about what is live).
-	if !verified && !refresh && testBeforeSubscribeUpsert != nil {
-		testBeforeSubscribeUpsert()
+
+	// Reserve the per-host pace slot BEFORE the row is minted: a
+	// host-cap refusal is then write-free — nothing minted, nothing to
+	// clean up — the refuse-before-any-write shape the subscription
+	// cap already has. A dry bucket's wait also precedes the row, so
+	// a crash mid-wait strands nothing for the sweeper. The price is
+	// that the wait reopens the cap's accounting gap; the re-check
+	// below closes it again before the write.
+	if !verified && !refresh {
+		if perr := s.paceHost(ctx, sub); perr != nil {
+			return nil, s.verifyWireErr(perr, sub)
+		}
+		if testBeforeSubscribeUpsert != nil {
+			testBeforeSubscribeUpsert()
+		}
+		// The pace wait — or a seam parked just above — sat between
+		// the initial cap check and this write, and a row minted after
+		// a wait cannot be counted during it. Re-check immediately
+		// before the upsert.
+		if rerr := s.recheckSubscriptionCap(ctx, sub); rerr != nil {
+			return nil, rerr
+		}
 	}
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
 		if errors.Is(err, store.ErrCreatorRevoked) {
@@ -556,7 +633,7 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 			if derr := s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
 				_ = s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID)
 			}
-			return nil, errCallbackEndpoint(callbackReason(err))
+			return nil, s.verifyWireErr(err, sub)
 		}
 		if err := s.opts.Store.SetWebhookSubscriptionStatus(ctx, sub.ID, store.WebhookSubActive); err != nil {
 			return nil, errInternal("subscription store unavailable")
@@ -649,19 +726,76 @@ func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
-// verifyCallback runs the handshake with its own timeout; a hanging
-// receiver must not hold the subscribe call.
-func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscription, secret []byte) error {
-	// Per-host pacing (SEP-3415's SHOULD, issue #13) before the POST:
-	// a dry bucket waits within the caller's context, so the wire
-	// keeps its closed error vocabulary and the destination host sees
-	// at most one handshake per refill interval regardless of how many
-	// callers queue.
+// paceHost reserves the per-host verification slot (SEP-3415's
+// SHOULD, issue #13) before any store write or receiver contact. A
+// dry bucket waits within the caller's context; a host-cap refusal
+// maps through verifyWireErr. Callers run this before the handshake,
+// so a refusal costs nothing to unwind.
+func (s *Server) paceHost(ctx context.Context, sub store.WebhookSubscription) error {
 	if host, uerr := url.Parse(sub.URL); uerr == nil && host.Hostname() != "" {
-		if werr := s.verifyHosts.take(ctx, host.Hostname()); werr != nil {
-			return werr
-		}
+		return s.verifyHosts.take(ctx, host.Hostname())
 	}
+	return nil
+}
+
+// verifyWireErr maps a failed verification onto the wire. A host-cap
+// refusal is a server limit, not an endpoint failure — the receiver
+// was never dialed — so it answers -32025 naming the limit, like the
+// subscription and push-stream caps, and never a
+// CallbackEndpointError, whose closed reason vocabulary would call a
+// connection the server itself declined to make "connection_refused".
+func (s *Server) verifyWireErr(err error, sub store.WebhookSubscription) error {
+	if errors.Is(err, errTooManyHosts) {
+		// Per-refusal like the subscription cap: the cap is only ever
+		// hit under a many-distinct-hosts flood, exactly when an
+		// operator needs the signal.
+		s.opts.Logger.Warn("verification host cap reached",
+			"subscription_id", sub.ID,
+			"owner_account", sub.OwnerAccount,
+			"limit", "verification_hosts",
+			"max", s.verifyHosts.maxKeys(),
+		)
+		return errResourceExhausted("verification_hosts", int64(s.verifyHosts.maxKeys()))
+	}
+	return errCallbackEndpoint(callbackReason(err))
+}
+
+// recheckSubscriptionCap re-runs the per-account cap decision after
+// the pace wait (or a parked test seam) that followed the initial
+// check: a row minted after a wait cannot be counted during it, so
+// the wait reopens the concurrency gap the initial check closed. A
+// row that appeared under this call's identity key means a sibling
+// won the key — that is not a new slot, and the upsert's conflict
+// clause governs what happens next. A still-fresh key at the cap is
+// refused ResourceExhausted with no write; the token the wait spent
+// is not refunded.
+func (s *Server) recheckSubscriptionCap(ctx context.Context, sub store.WebhookSubscription) error {
+	if s.opts.MaxWebhookSubscriptions <= 0 {
+		return nil
+	}
+	_, kerr := s.opts.Store.GetWebhookSubscriptionByKey(ctx, sub.OwnerAccount, sub.URL, sub.EventName, sub.Arguments)
+	if kerr == nil {
+		return nil
+	}
+	if !errors.Is(kerr, store.ErrNotFound) {
+		return errInternal("subscription store unavailable")
+	}
+	n, cerr := s.opts.Store.CountWebhookSubscriptionsByOwner(ctx, sub.OwnerAccount)
+	if cerr != nil {
+		return errInternal("subscription store unavailable")
+	}
+	if n >= s.opts.MaxWebhookSubscriptions {
+		s.opts.Logger.Warn("webhook subscription cap reached",
+			"owner_account", sub.OwnerAccount, "limit", s.opts.MaxWebhookSubscriptions)
+		return errResourceExhausted("subscriptions", s.opts.MaxWebhookSubscriptions)
+	}
+	return nil
+}
+
+// verifyCallback runs the handshake with its own timeout; a hanging
+// receiver must not hold the subscribe call. The per-host pace slot
+// is reserved by the caller (paceHost) before this runs.
+func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscription, secret []byte) error {
 	vctx, cancel := context.WithTimeout(ctx, verificationTimeout)
 	defer cancel()
 	err := delivery.VerifyCallback(vctx, s.deliveryClient, sub.URL, sub.ID, secret)

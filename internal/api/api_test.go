@@ -20,6 +20,7 @@ import (
 	"github.com/typograph/notimux/internal/config"
 	"github.com/typograph/notimux/internal/core/logtest"
 	"github.com/typograph/notimux/internal/ingest"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 	"github.com/typograph/notimux/internal/streams"
 )
@@ -170,8 +171,7 @@ func TestRegisterIgnoresSpoofedForwardedFor(t *testing.T) {
 }
 
 func TestRegistrationLimiterCap(t *testing.T) {
-	l := newIPLimiters()
-	l.max = 1
+	l := peer.NewLimiterWithCap(registrationRate, registrationBurst, 1)
 	if !l.Allow("old") {
 		t.Fatal("first key")
 	}
