@@ -1470,6 +1470,13 @@ func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
 	// sync.Once: Once.Do would park B behind A and deadlock.
 	parked := make(chan struct{})
 	release := make(chan struct{})
+	closeOnce := func(ch chan struct{}) {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
 	var mu sync.Mutex
 	first := true
 	testBeforeSubscribeUpsert = func() {
@@ -1483,6 +1490,13 @@ func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { testBeforeSubscribeUpsert = nil })
+
+	// The gate unwinds FIRST in cleanup (LIFO: registered after the
+	// client sessions, whose Close waits on the parked call), so a
+	// failed assertion with A at the seam fails the test instead of
+	// wedging the package; the select keeps the close idempotent
+	// against the happy path's release.
+	t.Cleanup(func() { closeOnce(release) })
 
 	// Goroutine calls cannot use the t.Fatal-happy helpers, so the
 	// raw method call is mirrored here (subWithOpts minus the Helper).
@@ -1501,7 +1515,11 @@ func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
 	// wait, and parks — no row minted.
 	resA := make(chan subCall, 1)
 	go func() { resA <- call(csA, "/a") }()
-	<-parked
+	select {
+	case <-parked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("A never reached the seam — a check ahead of it refused the call")
+	}
 
 	// B arrives mid-gap: its initial check sees the count still at
 	// zero — A has minted nothing — and B mints the one row the cap
@@ -1519,7 +1537,7 @@ func TestSubscribeCapHoldsAcrossPaceWait(t *testing.T) {
 
 	// Released, A's re-check sees B's row: the count is at the cap, so
 	// A is refused with no write of its own.
-	close(release)
+	closeOnce(release)
 	var a subCall
 	select {
 	case a = <-resA:
