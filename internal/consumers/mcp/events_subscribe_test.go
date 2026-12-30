@@ -1445,16 +1445,16 @@ func TestVerifyHostsPacing(t *testing.T) {
 
 	// The burst takes without waiting.
 	for i := 0; i < 2; i++ {
-		if _, ok := v.reserve("h"); !ok {
+		if _, ok, _ := v.reserve("h"); !ok {
 			t.Fatalf("burst take %d waited", i)
 		}
 	}
 	// The bucket is dry: the next token waits one refill.
-	if _, ok := v.reserve("h"); ok {
+	if _, ok, _ := v.reserve("h"); ok {
 		t.Fatal("dry bucket handed out a token")
 	}
 	// Another host paces independently — its burst is untouched.
-	if _, ok := v.reserve("other"); !ok {
+	if _, ok, _ := v.reserve("other"); !ok {
 		t.Fatal("per-host isolation broken: another host waited for h's refill")
 	}
 	// The paced take waits ≈ one refill interval before serving. The
@@ -1471,5 +1471,89 @@ func TestVerifyHostsPacing(t *testing.T) {
 	cancel()
 	if err := v.take(cctx, "h"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled take = %v, want context.Canceled", err)
+	}
+}
+
+// TestVerifyHostsBounded pins the eviction rule verifyHosts shares
+// with peer.Limiter (#50, in the capped shape the #56 review asked
+// for): distinct hosts cannot grow the map past its cap, a new host
+// at the cap is refused rather than waited for, an idle bucket is
+// forgotten to make room while a recent drained one keeps its debt,
+// sweeps run past half the cap rather than on every reserve, and a
+// forgotten host returns as a full bucket.
+func TestVerifyHostsBounded(t *testing.T) {
+	v := newVerifyHosts(2, 20*time.Millisecond)
+	v.max = 4
+
+	// Four fresh hosts fill the cap; the flood within the idle window
+	// cannot grow the map past it.
+	for i := 0; i < 4; i++ {
+		if _, ok, admitted := v.reserve(fmt.Sprintf("h%d", i)); !ok || !admitted {
+			t.Fatalf("fresh host %d: ok=%v admitted=%v", i, ok, admitted)
+		}
+	}
+	if len(v.buckets) != 4 {
+		t.Fatalf("buckets = %d, want the cap of 4", len(v.buckets))
+	}
+
+	// A fifth host is refused outright — the cap does not drain with
+	// time, so waiting cannot help. The uncancelled context proves
+	// take answers instead of parking on it.
+	if err := v.take(context.Background(), "fifth"); !errors.Is(err, errTooManyHosts) {
+		t.Fatalf("host past the cap: %v, want errTooManyHosts", err)
+	}
+
+	// An existing host still paces through the refusal, and its next
+	// take — the last of its burst — leaves it drained but recent,
+	// debt intact across the sweep.
+	if _, ok, _ := v.reserve("h0"); !ok {
+		t.Fatal("existing host lost its bucket at the cap")
+	}
+	if wait, ok, _ := v.reserve("h0"); ok || wait <= 0 {
+		t.Fatalf("recent drained bucket was reset by the sweep: ok=%v wait=%v", ok, wait)
+	}
+
+	// h3 leaves dry; an idle bucket is forgotten to make room for a
+	// new host.
+	if _, ok, _ := v.reserve("h3"); !ok {
+		t.Fatal("drain h3 before forgetting it")
+	}
+	v.mu.Lock()
+	v.buckets["h3"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	v.mu.Unlock()
+	if _, ok, admitted := v.reserve("newhost"); !ok || !admitted {
+		t.Fatalf("idle bucket not recycled: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := v.buckets["h3"]; still {
+		t.Fatal("idle bucket was not forgotten")
+	}
+
+	// The forgotten host returns as a full bucket, not the drained one
+	// it left as — once room is freed for it.
+	v.mu.Lock()
+	v.buckets["h2"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	v.mu.Unlock()
+	if _, ok, admitted := v.reserve("h3"); !ok || !admitted {
+		t.Fatalf("forgotten host did not return as a full bucket: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := v.buckets["h2"]; still {
+		t.Fatal("idle bucket was not forgotten to make room")
+	}
+
+	// The sweep is thresholded, not per-reserve: below half the cap an
+	// idle bucket survives — no scan runs, so nothing is dropped.
+	small := newVerifyHosts(2, 20*time.Millisecond)
+	small.max = 4
+	if _, ok, _ := small.reserve("only"); !ok {
+		t.Fatal("seed the small map")
+	}
+	small.mu.Lock()
+	small.buckets["only"].last = time.Now().Add(-2 * staleVerifyHostAfter)
+	small.mu.Unlock()
+	if _, ok, admitted := small.reserve("another"); !ok || !admitted {
+		t.Fatalf("reserve beside an idle bucket: ok=%v admitted=%v", ok, admitted)
+	}
+	if _, still := small.buckets["only"]; !still {
+		t.Fatal("idle bucket swept below the threshold")
 	}
 }

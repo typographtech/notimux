@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/netip"
 	"sort"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -60,8 +59,8 @@ const defaultBodyReadTimeout = 30 * time.Second
 // Handler serves POST /hooks/{stream_id}.
 type Handler struct {
 	opts    HandlerOptions
-	ips     *keyLimiters
-	streams *keyLimiters
+	ips     *peer.Limiter
+	streams *peer.Limiter
 	trusted []netip.Prefix
 	mux     *http.ServeMux
 }
@@ -73,8 +72,8 @@ func NewHandler(opts HandlerOptions) *Handler {
 	}
 	h := &Handler{
 		opts:    opts,
-		ips:     newKeyLimiters(ipRate, ipBurst),
-		streams: newKeyLimiters(streamRate, streamBurst),
+		ips:     peer.NewLimiter(ipRate, ipBurst),
+		streams: peer.NewLimiter(streamRate, streamBurst),
 		trusted: opts.TrustedProxies,
 	}
 	h.mux = http.NewServeMux()
@@ -232,77 +231,6 @@ func capMeta(m map[string]string) map[string]string {
 		total += len(m[k])
 	}
 	return out
-}
-
-// keyLimiters is a per-key token bucket (source IPs, stream IDs) with a
-// bound against key spray. Process-local — same single-node caveat as
-// the other limiters (#1).
-type keyLimiters struct {
-	mu    sync.Mutex
-	m     map[string]*rate.Limiter
-	last  map[string]time.Time
-	rl    rate.Limit
-	burst int
-	// max, when set, overrides the production key cap. Tests use it.
-	max int
-}
-
-func newKeyLimiters(rl rate.Limit, burst int) *keyLimiters {
-	return &keyLimiters{m: make(map[string]*rate.Limiter), last: make(map[string]time.Time), rl: rl, burst: burst}
-}
-
-// staleKeyAfter is when an idle limiter becomes prunable. Old entries
-// (a source IP that stopped sending, a stream that went quiet) are
-// safe to forget; their token buckets refill while untracked.
-const staleKeyAfter = time.Hour
-
-func (l *keyLimiters) Allow(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	// Opportunistic prune instead of a wholesale reset: a wholesale
-	// reset (the first draft) could be *sprayed* — an attacker sending
-	// 100k requests from distinct sources would wipe every honest
-	// stream's limit in one shot. This sweep only forgets entries idle
-	// long enough for their buckets to have fully refilled anyway.
-	if len(l.m) >= l.maxKeys()/2 {
-		for k := range l.m {
-			if time.Since(l.last[k]) > staleKeyAfter {
-				delete(l.m, k)
-				delete(l.last, k)
-			}
-		}
-	}
-
-	lim, ok := l.m[key]
-	if !ok {
-		if len(l.m) >= l.maxKeys() {
-			l.pruneIdle()
-		}
-		if len(l.m) >= l.maxKeys() {
-			return false
-		}
-		lim = rate.NewLimiter(l.rl, l.burst)
-		l.m[key] = lim
-	}
-	l.last[key] = time.Now()
-	return lim.Allow()
-}
-
-func (l *keyLimiters) maxKeys() int {
-	if l.max > 0 {
-		return l.max
-	}
-	return peer.MaxLimiterKeys
-}
-
-func (l *keyLimiters) pruneIdle() {
-	for k := range l.m {
-		if time.Since(l.last[k]) > staleKeyAfter {
-			delete(l.m, k)
-			delete(l.last, k)
-		}
-	}
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

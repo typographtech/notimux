@@ -35,6 +35,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/typograph/notimux/internal/delivery"
+	"github.com/typograph/notimux/internal/peer"
 	"github.com/typograph/notimux/internal/store"
 )
 
@@ -97,13 +98,17 @@ const (
 )
 
 // verifyHosts paces verification POSTs per destination host: one lazy
-// token bucket per host. Bounded state — one entry per host ever
-// verified against, a few words each.
+// token bucket per host. Bounded the way every other per-key limiter
+// is (peer.Limiter): the map is capped against host spray, a new host
+// at the cap is refused, and buckets idle past staleVerifyHostAfter
+// are forgotten to make room (#50).
 type verifyHosts struct {
 	mu      sync.Mutex
 	burst   float64
 	refill  time.Duration
 	buckets map[string]*verifyBucket
+	// max, when set, overrides the production key cap. Tests use it.
+	max int
 }
 
 type verifyBucket struct {
@@ -115,13 +120,27 @@ func newVerifyHosts(burst int, refill time.Duration) *verifyHosts {
 	return &verifyHosts{burst: float64(burst), refill: refill}
 }
 
+// staleVerifyHostAfter is when an idle host bucket becomes prunable.
+// A full bucket refills in burst×refill (four seconds at the defaults),
+// so a bucket idle this long has long been full — forgetting it is
+// indistinguishable from keeping it.
+const staleVerifyHostAfter = time.Hour
+
+// errTooManyHosts reports a new host refused at the key cap. It is a
+// refusal, not a wait: the cap does not drain with time, so waiting
+// cannot help.
+var errTooManyHosts = errors.New("mcp: too many distinct verification hosts")
+
 // take reserves one verification against host, waiting for the next
 // token when the bucket is dry; ctx ends the wait.
 func (v *verifyHosts) take(ctx context.Context, host string) error {
 	for {
-		wait, ok := v.reserve(host)
+		wait, ok, admitted := v.reserve(host)
 		if ok {
 			return nil
+		}
+		if !admitted {
+			return errTooManyHosts
 		}
 		select {
 		case <-ctx.Done():
@@ -131,14 +150,31 @@ func (v *verifyHosts) take(ctx context.Context, host string) error {
 	}
 }
 
-// reserve holds one token for host or reports the wait until one. The
-// lazy refill clamps at the burst; the mutex is never held across a
-// wait, so hosts pace independently.
-func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
+// reserve holds one token for host, reports the wait until one
+// (ok=false, admitted=true), or reports that a new host was refused at
+// the cap with no idle room (admitted=false). The lazy refill clamps
+// at the burst; the mutex is never held across a wait, so hosts pace
+// independently.
+func (v *verifyHosts) reserve(host string) (wait time.Duration, ok, admitted bool) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	b, ok := v.buckets[host]
-	if !ok {
+
+	// Same thresholded sweep as peer.Limiter, not a scan on every
+	// reserve: a fresh-host flood keeps its entries recent, so an
+	// every-reserve scan would be O(N) per call against it and O(N²)
+	// across it, all under the mutex. Past half the cap only, and only
+	// idle entries go.
+	if len(v.buckets) >= v.maxKeys()/2 {
+		v.pruneIdle()
+	}
+	b, found := v.buckets[host]
+	if !found {
+		if len(v.buckets) >= v.maxKeys() {
+			v.pruneIdle()
+		}
+		if len(v.buckets) >= v.maxKeys() {
+			return 0, false, false
+		}
 		b = &verifyBucket{tokens: v.burst, last: time.Now()}
 		if v.buckets == nil {
 			v.buckets = map[string]*verifyBucket{}
@@ -155,9 +191,28 @@ func (v *verifyHosts) reserve(host string) (time.Duration, bool) {
 	b.last = now
 	if b.tokens >= 1 {
 		b.tokens--
-		return 0, true
+		return 0, true, true
 	}
-	return time.Duration((1 - b.tokens) * float64(v.refill)), false
+	return time.Duration((1 - b.tokens) * float64(v.refill)), false, true
+}
+
+func (v *verifyHosts) maxKeys() int {
+	if v.max > 0 {
+		return v.max
+	}
+	return peer.MaxLimiterKeys
+}
+
+// pruneIdle forgets buckets idle past staleVerifyHostAfter. A
+// wholesale reset is deliberately avoided — it is sprayable: an
+// attacker verifying against many distinct hosts would wipe every
+// honest host's limiter in one shot.
+func (v *verifyHosts) pruneIdle() {
+	for h, b := range v.buckets {
+		if time.Since(b.last) > staleVerifyHostAfter {
+			delete(v.buckets, h)
+		}
+	}
 }
 
 // testBeforeSubscribeUpsert, when set, parks a lapsed first subscribe

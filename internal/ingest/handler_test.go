@@ -400,7 +400,7 @@ func TestIngestClientIPLimit(t *testing.T) {
 		Registry:     NewRegistry(GitHubAdapter{}),
 		MaxBodyBytes: 1 << 20,
 	})
-	h.ips = newKeyLimiters(0, 1)
+	h.ips = peer.NewLimiter(0, 1)
 
 	// Untrusted peer: a spoofed header does not mint a new bucket.
 	first := hookReq("192.0.2.10:9", "203.0.113.1")
@@ -411,13 +411,13 @@ func TestIngestClientIPLimit(t *testing.T) {
 	if w := serve(h, second); w.Code != http.StatusTooManyRequests {
 		t.Fatalf("spoofed XFF reset the bucket: status %d", w.Code)
 	}
-	if _, ok := h.ips.m["203.0.113.1"]; ok {
+	if h.ips.Has("203.0.113.1") {
 		t.Fatal("untrusted XFF became a limiter key")
 	}
 
 	// Trusted peer, two headers: the proxy-appended value is the key,
 	// not the client-supplied first header.
-	h.ips = newKeyLimiters(0, 1)
+	h.ips = peer.NewLimiter(0, 1)
 	trusted, err := peer.ParseList("10.1.1.1")
 	if err != nil {
 		t.Fatal(err)
@@ -427,10 +427,10 @@ func TestIngestClientIPLimit(t *testing.T) {
 	r.Header.Add("X-Forwarded-For", "1.1.1.1")
 	r.Header.Add("X-Forwarded-For", "203.0.113.5")
 	serve(h, r)
-	if _, ok := h.ips.m["203.0.113.5"]; !ok {
-		t.Fatalf("keys = %v, want the appended address", keysOf(h.ips.m))
+	if !h.ips.Has("203.0.113.5") {
+		t.Fatalf("keys = %v, want the appended address", h.ips.Keys())
 	}
-	if _, ok := h.ips.m["1.1.1.1"]; ok {
+	if h.ips.Has("1.1.1.1") {
 		t.Fatal("leftmost spoof became a limiter key")
 	}
 	again := hookReq("10.1.1.1:9", "")
@@ -448,22 +448,21 @@ func TestIngestUnknownIDDoesNotGrowStreamMap(t *testing.T) {
 		Registry:     NewRegistry(GitHubAdapter{}),
 		MaxBodyBytes: 1 << 20,
 	})
-	h.ips = newKeyLimiters(0, 2)
+	h.ips = peer.NewLimiter(0, 2)
 	w := serve(h, hookReq("192.0.2.8:9", ""))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("unknown stream: %d", w.Code)
 	}
-	if len(h.streams.m) != 0 {
-		t.Fatalf("unknown id created %d stream-limiter keys", len(h.streams.m))
+	if n := h.streams.Len(); n != 0 {
+		t.Fatalf("unknown id created %d stream-limiter keys", n)
 	}
-	if len(h.ips.m) != 1 {
-		t.Fatalf("IP keys = %d, want 1", len(h.ips.m))
+	if n := h.ips.Len(); n != 1 {
+		t.Fatalf("IP keys = %d, want 1", n)
 	}
 }
 
 func TestKeyLimiterCap(t *testing.T) {
-	l := newKeyLimiters(rate.Inf, 1)
-	l.max = 1
+	l := peer.NewLimiterWithCap(rate.Inf, 1, 1)
 	if !l.Allow("old") {
 		t.Fatal("first key")
 	}
@@ -473,11 +472,11 @@ func TestKeyLimiterCap(t *testing.T) {
 	if !l.Allow("old") {
 		t.Fatal("existing key should still pass")
 	}
-	l.last["old"] = time.Now().Add(-2 * staleKeyAfter)
+	l.AgeKey("old", 2*peer.StaleAfter)
 	if !l.Allow("fresh") {
 		t.Fatal("idle entry should be pruned to make room")
 	}
-	if _, ok := l.m["old"]; ok {
+	if l.Has("old") {
 		t.Fatal("idle entry was not pruned")
 	}
 }
@@ -508,14 +507,6 @@ func serve(h *Handler, r *http.Request) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
-}
-
-func keysOf(m map[string]*rate.Limiter) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
 }
 
 func timeNowUnix() string {

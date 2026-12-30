@@ -111,7 +111,7 @@ type Server struct {
 	// pushSlots counts live push streams per principal.
 	pushSlots *streamSlots
 	// verifyHosts paces verification POSTs per destination host
-	// (issue #13; SEP-3415's SHOULD).
+	// (issue #13; SEP-3415's SHOULD), bounded per #50.
 	verifyHosts *verifyHosts
 	// tokenRevoked, when set, replaces the store lookup. Tests inject a
 	// database error so a busy lookup does not drop a live stream.

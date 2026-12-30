@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -41,14 +40,14 @@ type Server struct {
 	store   *store.Store
 	streams *streams.Service
 	log     *slog.Logger
-	ips     *ipLimiters
+	ips     *peer.Limiter
 	trusted []netip.Prefix
 	subs    SubscriptionRemover
 }
 
 // New creates a Server.
 func New(cfg config.Config, st *store.Store, svc *streams.Service, log *slog.Logger) *Server {
-	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: newIPLimiters(), trusted: cfg.TrustedProxies}
+	return &Server{cfg: cfg, store: st, streams: svc, log: log, ips: peer.NewLimiter(registrationRate, registrationBurst), trusted: cfg.TrustedProxies}
 }
 
 // SetSubscriptionRemover wires the delivery queue so a revoked token's
@@ -519,55 +518,14 @@ func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) 
 	writeError(w, http.StatusInternalServerError, "internal error")
 }
 
-// ipLimiters rate-limits registration per client IP. Registration is a
-// rare event; the default is deliberately tight.
+// Registration rate limits (ROADMAP.md §7). Registration is a rare
+// event; the default is deliberately tight.
 //
 // Process-local: enforcement is single-node only until a store-backed
 // limiter lands before multi-replica SaaS (#1; see ROADMAP.md §7).
 // Stream-creation caps (ROADMAP.md §7) arrive with the stream tools in
 // M2.
-type ipLimiters struct {
-	mu  sync.Mutex
-	m   map[string]*ipEntry
-	max int
-}
-
-type ipEntry struct {
-	lim  *rate.Limiter
-	last time.Time
-}
-
-func newIPLimiters() *ipLimiters {
-	return &ipLimiters{m: make(map[string]*ipEntry)}
-}
-
-// Allow consumes one registration slot for ip.
-func (l *ipLimiters) Allow(ip string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if e, ok := l.m[ip]; ok {
-		e.last = time.Now()
-		return e.lim.Allow()
-	}
-	if len(l.m) >= l.maxKeys() {
-		for k, v := range l.m {
-			if time.Since(v.last) > time.Hour {
-				delete(l.m, k)
-			}
-		}
-	}
-	if len(l.m) >= l.maxKeys() {
-		return false
-	}
-	e := &ipEntry{lim: rate.NewLimiter(rate.Limit(0.2), 3), last: time.Now()} // 3 burst, then 1 per 5s
-	l.m[ip] = e
-	return e.lim.Allow()
-}
-
-func (l *ipLimiters) maxKeys() int {
-	if l.max > 0 {
-		return l.max
-	}
-	return peer.MaxLimiterKeys
-}
+const (
+	registrationRate  = rate.Limit(0.2) // 3 burst, then 1 per 5s
+	registrationBurst = 3
+)
