@@ -567,6 +567,9 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// existing grant untouched; the new secret and TTL apply only on
 	// success.
 	if !verified && refresh {
+		if err := s.paceHost(ctx, sub); err != nil {
+			return nil, s.verifyWireErr(err, sub)
+		}
 		if err := s.verifyCallback(ctx, sub, secret); err != nil {
 			return nil, s.verifyWireErr(err, sub)
 		}
@@ -580,8 +583,18 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// its own secret and TTL are ignored, the wart #40's narrow guard
 	// accepts (the response reports the surviving row, so it never
 	// lies about what is live).
-	if !verified && !refresh && testBeforeSubscribeUpsert != nil {
-		testBeforeSubscribeUpsert()
+	// Reserve the per-host pace slot BEFORE the row is minted: a
+	// host-cap refusal is then write-free — nothing minted, nothing to
+	// clean up — the refuse-before-any-write shape the subscription
+	// cap already has. A dry bucket's wait also precedes the row, so
+	// a crash mid-wait strands nothing for the sweeper.
+	if !verified && !refresh {
+		if perr := s.paceHost(ctx, sub); perr != nil {
+			return nil, s.verifyWireErr(perr, sub)
+		}
+		if testBeforeSubscribeUpsert != nil {
+			testBeforeSubscribeUpsert()
+		}
 	}
 	if err := s.opts.Store.UpsertWebhookSubscription(ctx, &sub, secretRotationGrace); err != nil {
 		if errors.Is(err, store.ErrCreatorRevoked) {
@@ -706,6 +719,18 @@ func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
+// paceHost reserves the per-host verification slot (SEP-3415's
+// SHOULD, issue #13) before any store write or receiver contact. A
+// dry bucket waits within the caller's context; a host-cap refusal
+// maps through verifyWireErr. Callers run this before the handshake,
+// so a refusal costs nothing to unwind.
+func (s *Server) paceHost(ctx context.Context, sub store.WebhookSubscription) error {
+	if host, uerr := url.Parse(sub.URL); uerr == nil && host.Hostname() != "" {
+		return s.verifyHosts.take(ctx, host.Hostname())
+	}
+	return nil
+}
+
 // verifyWireErr maps a failed verification onto the wire. A host-cap
 // refusal is a server limit, not an endpoint failure — the receiver
 // was never dialed — so it answers -32025 naming the limit, like the
@@ -729,19 +754,9 @@ func (s *Server) verifyWireErr(err error, sub store.WebhookSubscription) error {
 }
 
 // verifyCallback runs the handshake with its own timeout; a hanging
-// receiver must not hold the subscribe call.
+// receiver must not hold the subscribe call. The per-host pace slot
+// is reserved by the caller (paceHost) before this runs.
 func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscription, secret []byte) error {
-	// Per-host pacing (SEP-3415's SHOULD, issue #13) before the POST:
-	// a dry bucket waits within the caller's context, so the wire
-	// keeps its closed error vocabulary and the destination host sees
-	// at most one handshake per refill interval regardless of how many
-	// callers queue. The one exception is the host cap (#50): a new
-	// host refused there answers -32025 via verifyWireErr.
-	if host, uerr := url.Parse(sub.URL); uerr == nil && host.Hostname() != "" {
-		if werr := s.verifyHosts.take(ctx, host.Hostname()); werr != nil {
-			return werr
-		}
-	}
 	vctx, cancel := context.WithTimeout(ctx, verificationTimeout)
 	defer cancel()
 	err := delivery.VerifyCallback(vctx, s.deliveryClient, sub.URL, sub.ID, secret)
