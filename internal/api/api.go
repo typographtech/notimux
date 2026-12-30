@@ -523,8 +523,6 @@ func (s *Server) serverError(w http.ResponseWriter, r *http.Request, err error) 
 //
 // Process-local: enforcement is single-node only until a store-backed
 // limiter lands before multi-replica SaaS (#1; see ROADMAP.md §7).
-// Stream-creation caps (ROADMAP.md §7) arrive with the stream tools in
-// M2.
 const (
 	registrationRate  = rate.Limit(0.2) // 3 burst, then 1 per 5s
 	registrationBurst = 3

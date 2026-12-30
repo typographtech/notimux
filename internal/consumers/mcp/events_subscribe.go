@@ -88,10 +88,13 @@ const (
 // host per second, a small burst. The per-(principal, url) cache
 // already spares honest re-subscribes the handshake for a day, so this
 // only binds cross-URL / cross-principal bursts against one host. A
-// dry bucket WAITS within the caller's context — no new error shape on
-// the wire; a hammering caller's excess handshakes queue at the refill
-// rate and lapse into the existing timeout classification. Hard-coded
-// per ROADMAP §9.
+// dry bucket WAITS within the caller's context — a hammering caller's
+// excess handshakes queue at the refill rate and lapse into the
+// existing timeout classification, no new error shape. The one
+// exception is the host cap (#50): a new host refused there is a
+// server limit, answered ResourceExhausted like the other caps
+// (verifyWireErr) — never an endpoint failure, since the receiver is
+// never dialed. Hard-coded per ROADMAP §9.
 const (
 	verifyHostBurst  = 4
 	verifyHostRefill = time.Second
@@ -128,7 +131,8 @@ const staleVerifyHostAfter = time.Hour
 
 // errTooManyHosts reports a new host refused at the key cap. It is a
 // refusal, not a wait: the cap does not drain with time, so waiting
-// cannot help.
+// cannot help. verifyWireErr maps it to -32025, the spec's
+// server-limit code, never a CallbackEndpointError.
 var errTooManyHosts = errors.New("mcp: too many distinct verification hosts")
 
 // take reserves one verification against host, waiting for the next
@@ -159,11 +163,11 @@ func (v *verifyHosts) reserve(host string) (wait time.Duration, ok, admitted boo
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	// Same thresholded sweep as peer.Limiter, not a scan on every
-	// reserve: a fresh-host flood keeps its entries recent, so an
-	// every-reserve scan would be O(N) per call against it and O(N²)
-	// across it, all under the mutex. Past half the cap only, and only
-	// idle entries go.
+	// Same thresholded sweep as peer.Limiter: thresholding removes the
+	// scan only while the map is small — past half the cap every
+	// reserve still sweeps under the mutex, and a fresh-host flood
+	// keeps its entries recent, so the idle age never prunes them. The
+	// cap, not the sweep, is the bound.
 	if len(v.buckets) >= v.maxKeys()/2 {
 		v.pruneIdle()
 	}
@@ -203,10 +207,8 @@ func (v *verifyHosts) maxKeys() int {
 	return peer.MaxLimiterKeys
 }
 
-// pruneIdle forgets buckets idle past staleVerifyHostAfter. A
-// wholesale reset is deliberately avoided — it is sprayable: an
-// attacker verifying against many distinct hosts would wipe every
-// honest host's limiter in one shot.
+// pruneIdle forgets buckets idle past staleVerifyHostAfter — never a
+// wholesale reset (peer.Limiter's Allow records why that is sprayable).
 func (v *verifyHosts) pruneIdle() {
 	for h, b := range v.buckets {
 		if time.Since(b.last) > staleVerifyHostAfter {
@@ -566,7 +568,7 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 	// success.
 	if !verified && refresh {
 		if err := s.verifyCallback(ctx, sub, secret); err != nil {
-			return nil, errCallbackEndpoint(callbackReason(err))
+			return nil, s.verifyWireErr(err, sub)
 		}
 	}
 
@@ -611,7 +613,7 @@ func (s *Server) subscribe(ctx context.Context, params *SubscribeEventsParams) (
 			if derr := s.opts.Store.DeleteWebhookSubscriptionIfPending(ctx, sub.ID); derr == nil {
 				_ = s.opts.Queue.Remove(ctx, sub.StreamID, sub.ID)
 			}
-			return nil, errCallbackEndpoint(callbackReason(err))
+			return nil, s.verifyWireErr(err, sub)
 		}
 		if err := s.opts.Store.SetWebhookSubscriptionStatus(ctx, sub.ID, store.WebhookSubActive); err != nil {
 			return nil, errInternal("subscription store unavailable")
@@ -704,6 +706,28 @@ func (s *Server) grantGone(ctx context.Context, id string) (bool, error) {
 	return true, nil
 }
 
+// verifyWireErr maps a failed verification onto the wire. A host-cap
+// refusal is a server limit, not an endpoint failure — the receiver
+// was never dialed — so it answers -32025 naming the limit, like the
+// subscription and push-stream caps, and never a
+// CallbackEndpointError, whose closed reason vocabulary would call a
+// connection the server itself declined to make "connection_refused".
+func (s *Server) verifyWireErr(err error, sub store.WebhookSubscription) error {
+	if errors.Is(err, errTooManyHosts) {
+		// Per-refusal like the subscription cap: the cap is only ever
+		// hit under a many-distinct-hosts flood, exactly when an
+		// operator needs the signal.
+		s.opts.Logger.Warn("verification host cap reached",
+			"subscription_id", sub.ID,
+			"owner_account", sub.OwnerAccount,
+			"limit", "verification_hosts",
+			"max", s.verifyHosts.maxKeys(),
+		)
+		return errResourceExhausted("verification_hosts", int64(s.verifyHosts.maxKeys()))
+	}
+	return errCallbackEndpoint(callbackReason(err))
+}
+
 // verifyCallback runs the handshake with its own timeout; a hanging
 // receiver must not hold the subscribe call.
 func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscription, secret []byte) error {
@@ -711,7 +735,8 @@ func (s *Server) verifyCallback(ctx context.Context, sub store.WebhookSubscripti
 	// a dry bucket waits within the caller's context, so the wire
 	// keeps its closed error vocabulary and the destination host sees
 	// at most one handshake per refill interval regardless of how many
-	// callers queue.
+	// callers queue. The one exception is the host cap (#50): a new
+	// host refused there answers -32025 via verifyWireErr.
 	if host, uerr := url.Parse(sub.URL); uerr == nil && host.Hostname() != "" {
 		if werr := s.verifyHosts.take(ctx, host.Hostname()); werr != nil {
 			return werr

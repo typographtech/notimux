@@ -1475,14 +1475,11 @@ func TestVerifyHostsPacing(t *testing.T) {
 }
 
 // TestVerifyHostsBounded pins the eviction rule verifyHosts shares
-// with peer.Limiter (#50, in the capped shape the #56 review asked
-// for): distinct hosts cannot grow the map past its cap, a new host
-// at the cap is refused rather than waited for, an idle bucket is
-// forgotten to make room while a recent drained one keeps its debt,
-// sweeps run past half the cap rather than on every reserve, and a
-// forgotten host returns as a full bucket.
+// with peer.Limiter (#50): capped, refused-not-waited at the cap,
+// idle-forgotten, debt-keeping, threshold-swept. The refill is an
+// hour so no debt assertion can be outrun.
 func TestVerifyHostsBounded(t *testing.T) {
-	v := newVerifyHosts(2, 20*time.Millisecond)
+	v := newVerifyHosts(2, time.Hour)
 	v.max = 4
 
 	// Four fresh hosts fill the cap; the flood within the idle window
@@ -1542,7 +1539,7 @@ func TestVerifyHostsBounded(t *testing.T) {
 
 	// The sweep is thresholded, not per-reserve: below half the cap an
 	// idle bucket survives — no scan runs, so nothing is dropped.
-	small := newVerifyHosts(2, 20*time.Millisecond)
+	small := newVerifyHosts(2, time.Hour)
 	small.max = 4
 	if _, ok, _ := small.reserve("only"); !ok {
 		t.Fatal("seed the small map")
@@ -1555,5 +1552,88 @@ func TestVerifyHostsBounded(t *testing.T) {
 	}
 	if _, still := small.buckets["only"]; !still {
 		t.Fatal("idle bucket swept below the threshold")
+	}
+}
+
+// TestSubscribeVerifyHostCap pins the wire shape of a host-cap
+// refusal (#50): -32025 naming the limit, never a CallbackEndpointError
+// — the receiver is never dialed. A first subscribe still cleans up
+// the pending row it minted; a refresh leaves the live grant on its
+// own terms.
+func TestSubscribeVerifyHostCap(t *testing.T) {
+	ctx := context.Background()
+	ts, st, _, queue, s := newWebhookStack(t, true)
+
+	recv := &echoReceiver{}
+	rs := httptest.NewTLSServer(recv.handler())
+	t.Cleanup(rs.Close)
+
+	secretString := testWhsec(t)
+	acct, streamID, token := streamWithSource(t, st, "github")
+	cs := subscribeClient(ctx, t, ts.URL, token)
+
+	// A one-slot map holding a host that is not the receiver's: every
+	// real callback host is a new key at the cap.
+	armCap := func() {
+		s.verifyHosts = newVerifyHosts(verifyHostBurst, verifyHostRefill)
+		s.verifyHosts.max = 1
+		if _, ok, admitted := s.verifyHosts.reserve("filler.invalid"); !ok || !admitted {
+			t.Fatal("fill the host cap")
+		}
+	}
+
+	// The first subscribe is refused without receiver contact, and the
+	// pending row it minted does not survive the refusal.
+	armCap()
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil,
+		-32025, `"limit":"verification_hosts"`, `"max":1`)
+	if recv.handshakes() != 0 {
+		t.Fatal("the host-cap refusal dialed the receiver")
+	}
+	if _, kerr := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID))); !errors.Is(kerr, store.ErrNotFound) {
+		t.Fatalf("refused first subscribe left a row: %v", kerr)
+	}
+
+	// Disarm the cap so a live grant can exist. Its handshake is the
+	// only receiver contact this test makes.
+	s.verifyHosts = newVerifyHosts(verifyHostBurst, verifyHostRefill)
+	first := mustSubscribe(ctx, t, cs, "github.webhook", streamID, rs.URL, secretString, nil)
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("consumer missing after the live subscribe")
+	}
+	row, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("row: %v", err)
+	}
+
+	// A day past the cache, a refresh must re-run the handshake. With
+	// the cap re-armed it is refused instead — and the live grant
+	// keeps its own terms: the refresh's new secret and longer TTL
+	// never apply, the consumer stays.
+	armCap()
+	if err := st.MarkWebhookVerified(ctx, acct.ID, rs.URL, time.Now().Add(-25*time.Hour)); err != nil {
+		t.Fatalf("lapse the verification cache: %v", err)
+	}
+	longer := int64(30 * 24 * 3600 * 1000)
+	subscribeExpectCode(ctx, t, cs, "github.webhook", streamID, rs.URL, testWhsec(t), &longer,
+		-32025, `"limit":"verification_hosts"`, `"max":1`)
+	if recv.handshakes() != 1 {
+		t.Fatalf("handshakes = %d, want 1 (the live subscribe only)", recv.handshakes())
+	}
+	after, err := st.GetWebhookSubscriptionByKey(ctx, acct.ID, rs.URL, "github.webhook", string(pollArgs(streamID)))
+	if err != nil {
+		t.Fatalf("the refused refresh deleted the live row: %v", err)
+	}
+	if after.ID != first.ID || after.Status != store.WebhookSubActive {
+		t.Fatalf("row = id %s status %s", after.ID, after.Status)
+	}
+	if after.Secret != row.Secret {
+		t.Fatal("the refused refresh replaced the secret")
+	}
+	if !after.ExpiresAt.Equal(row.ExpiresAt) {
+		t.Fatalf("the refused refresh moved the expiry: %v vs %v", after.ExpiresAt, row.ExpiresAt)
+	}
+	if !queue.Exists(streamID, first.ID) {
+		t.Fatal("the refused refresh removed the consumer")
 	}
 }

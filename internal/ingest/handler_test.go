@@ -472,13 +472,6 @@ func TestKeyLimiterCap(t *testing.T) {
 	if !l.Allow("old") {
 		t.Fatal("existing key should still pass")
 	}
-	l.AgeKey("old", 2*peer.StaleAfter)
-	if !l.Allow("fresh") {
-		t.Fatal("idle entry should be pruned to make room")
-	}
-	if l.Has("old") {
-		t.Fatal("idle entry was not pruned")
-	}
 }
 
 func discardStore(t *testing.T) *store.Store {

@@ -270,8 +270,9 @@ func TestValidationAndSources(t *testing.T) {
 	}
 }
 
-// A new key at the cap is refused. An idle key is forgotten to make
-// room; a recently used key keeps its bucket and still passes.
+// A new key at the cap is refused; a recently used key keeps passing.
+// Idle-forget and sweep-keeps-debt are pinned in internal/peer, where
+// the tests can backdate entries directly.
 func TestAccountLimiterCap(t *testing.T) {
 	l := peer.NewLimiterWithCap(rate.Inf, 1, 2)
 	if !l.Allow("recent") || !l.Allow("idle") {
@@ -282,16 +283,6 @@ func TestAccountLimiterCap(t *testing.T) {
 	}
 	if !l.Allow("recent") {
 		t.Fatal("existing key under its rate should keep passing")
-	}
-	l.AgeKey("idle", 2*peer.StaleAfter)
-	if !l.Allow("fresh") {
-		t.Fatal("idle entry should be forgotten to make room")
-	}
-	if l.Has("idle") {
-		t.Fatal("idle entry was not forgotten")
-	}
-	if !l.Allow("recent") {
-		t.Fatal("recently used key should survive the sweep and still pass")
 	}
 }
 

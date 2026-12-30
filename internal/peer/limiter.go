@@ -64,9 +64,12 @@ func (l *Limiter) Allow(key string) bool {
 	// reset: a wholesale reset (the first draft) could be *sprayed* —
 	// an attacker sending 100k requests from distinct sources would
 	// wipe every honest key's limit in one shot. This sweep only
-	// forgets entries idle long enough for their buckets to have fully
-	// refilled anyway, and only once the map is halfway full, so a
-	// small map never pays for one.
+	// forgets entries idle long enough for their buckets to have
+	// fully refilled anyway, and only once the map is halfway full.
+	// Thresholding removes the scan while the map is small; near the
+	// cap every Allow still scans, and a fresh-key flood at the cap
+	// still costs O(map) per call — the hard cap, not the sweep, is
+	// the bound. A time-throttled sweep is follow-up work.
 	if len(l.m) >= l.maxKeys()/2 {
 		l.pruneIdle()
 	}
@@ -111,16 +114,6 @@ func (l *Limiter) Keys() []string {
 	}
 	sort.Strings(out)
 	return out
-}
-
-// AgeKey backdates key's last-use stamp by age, making the entry look
-// idle. Tests use it instead of sleeping past StaleAfter.
-func (l *Limiter) AgeKey(key string, age time.Duration) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if e, ok := l.m[key]; ok {
-		e.last = time.Now().Add(-age)
-	}
 }
 
 func (l *Limiter) maxKeys() int {
